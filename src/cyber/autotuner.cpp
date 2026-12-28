@@ -115,7 +115,8 @@ const char * autotune_status_reason(AutotuneStatus status) noexcept {
 }
 
 const char * autotune_execution_class() noexcept {
-    return "classical-cpu-deterministic";
+    const char * result = "classical-cpu-deterministic";
+    return result;
 }
 
 ResourceEstimate estimate_resources(const TunerParams & p) noexcept {
