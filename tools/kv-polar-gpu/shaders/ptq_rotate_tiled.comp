@@ -1,0 +1,126 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// Provenance-Declaration: cyber-llama fork addition (commit 128a487c7, module kv_polar_gpu; rights MIT-llama-fork; base LICENSE MIT, NOTICE.cyber.md).
+// Origin: standard-engineering (Vulkan compute decoder tool for the PTQ v1 wire).
+// Clean-room: authored for cyber-llama from published algorithms, standard mathematics, public specifications and concept-level design notes; no third-party or sibling-repository code copied (NOTICE.cyber.md section 2).
+// Provenance note: author declaration observed on disk; not an independent legal attestation.
+// PTQ v1 inverse rotation, shared-memory tiled (Vulkan compute): x_row = R^T y_row.
+//
+// R is the CPU-built orthogonal rotation (ptq_make_rotation, read-only), one
+// dim x dim matrix per head. Each workgroup owns one head and a tile of
+// ROT_M rows: every thread computes one (or more) output columns j by
+// accumulating
+//
+//     acc[j] = sum_i R[i][j] * Y[i]        (i ascending, f32)
+//
+// ACCUMULATION PRECISION: one f32 accumulator per output, i strictly
+// ascending, separate multiply and add (`precise`, no FMA contraction). This
+// is the exact arithmetic of the CPU f32 twin (cpu_rotate_inverse_f32) and of
+// the baseline shader, so the result is bit-exact against both. It is NOT the
+// codec's f64-accumulating rotate_inverse(); the host reports the f64
+// reference tolerance separately.
+//
+// Tuning knobs (all measured by the host, none assumed):
+//   ROT_LS  local_size_x (compile-time variant: 64 or 128)
+//   ROT_M   rows per workgroup (compile-time variant: 1, 2, 4, 8)
+//   pc.tile 0 = read Y directly from global (broadcast, L1-cached);
+//           64 = stage the Y tile in shared memory (ROT_M * 64 floats).
+// R reads R[i*dim + j] are coalesced across threads for fixed i, and each R
+// element is reused across the row tile.
+//
+// CLASSICAL ONLY.
+
+#ifndef ROT_LS
+#define ROT_LS 64
+#endif
+#ifndef ROT_M
+#define ROT_M 8
+#endif
+#define ROT_TILE 64
+
+layout(local_size_x = ROT_LS) in;
+
+layout(std430, binding = 0) readonly buffer Rm    { float R[]; };
+layout(std430, binding = 1) readonly buffer Yin   { float Y[]; };
+layout(std430, binding = 2) writeonly buffer Xout { float X[]; };
+layout(std430, binding = 3) buffer Flags          { uint flags[]; };
+
+layout(push_constant) uniform PC {
+    uint dim;        // head dimension
+    uint heads;      // number of heads (R is heads * dim * dim)
+    uint row_width;  // dim * heads
+    uint rows;       // token rows
+    uint tile;       // 0 = no staging, else stage width (64)
+} pc;
+
+shared float sY[ROT_M * ROT_TILE];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+
+    // Workgroup -> (row tile, head). Head varies fastest so consecutive
+    // workgroups touch the same Y rows with different R blocks.
+    uint wg = gl_WorkGroupID.x;
+    uint h = wg % pc.heads;
+    uint rb = wg / pc.heads;
+    uint row0 = rb * ROT_M;
+    if (row0 >= pc.rows) return;
+    uint mv = min(ROT_M, pc.rows - row0);
+    uint rbase = h * pc.dim * pc.dim;
+    uint jgroups = (pc.dim + ROT_LS - 1u) / ROT_LS;
+
+    for (uint jg = 0; jg < jgroups; ++jg) {
+        uint j = jg * ROT_LS + tid;
+        // Clamp the R index for threads past dim in the last j-group: the
+        // barrier schedule must stay uniform, only the stores are guarded.
+        uint jr = min(j, pc.dim - 1u);
+        // One f32 accumulator per tiled row; constant-bound loops keep them
+        // in registers (a dynamically indexed array spills to local memory).
+        float acc[ROT_M];
+        for (uint m = 0; m < ROT_M; ++m) acc[m] = 0.0;
+        if (pc.tile == 0u) {
+            for (uint i = 0; i < pc.dim; ++i) {
+                float r = R[rbase + i * pc.dim + jr];
+                for (uint m = 0; m < ROT_M; ++m) {
+                    if (m < mv) {
+                        // precise: forbid FMA contraction so the reduction
+                        // matches the documented mul+add CPU twin.
+                        precise float term = r * Y[(row0 + m) * pc.row_width + h * pc.dim + i];
+                        acc[m] = acc[m] + term;
+                    }
+                }
+            }
+        } else {
+            // Uniform barrier schedule: every invocation runs the same
+            // i-tile loop, only the loads/stores are guarded.
+            for (uint i0 = 0; i0 < pc.dim; i0 += ROT_TILE) {
+                uint tc = min(ROT_TILE, pc.dim - i0);
+                for (uint idx = tid; idx < mv * tc; idx += ROT_LS) {
+                    uint m = idx / tc;
+                    uint ii = idx % tc;
+                    sY[idx] = Y[(row0 + m) * pc.row_width + h * pc.dim + i0 + ii];
+                }
+                barrier();
+                for (uint ii = 0; ii < tc; ++ii) {
+                    float r = R[rbase + (i0 + ii) * pc.dim + jr];
+                    for (uint m = 0; m < ROT_M; ++m) {
+                        if (m < mv) {
+                            precise float term = r * sY[m * tc + ii];
+                            acc[m] = acc[m] + term;
+                        }
+                    }
+                }
+                barrier();
+            }
+        }
+        if (j < pc.dim) {
+            for (uint m = 0; m < ROT_M; ++m) {
+                if (m < mv) {
+                    uint o = (row0 + m) * pc.row_width + h * pc.dim + j;
+                    X[o] = acc[m];
+                    if (isnan(acc[m]) || isinf(acc[m])) atomicOr(flags[0], 1u);
+                }
+            }
+        }
+    }
+}

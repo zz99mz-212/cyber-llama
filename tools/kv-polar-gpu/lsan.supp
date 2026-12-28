@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT
+# Provenance-Declaration: cyber-llama fork addition (commit 128a487c7, module kv_polar_gpu; rights MIT-llama-fork; base LICENSE MIT, NOTICE.cyber.md).
+# Origin: standard-engineering (Vulkan compute decoder tool for the PTQ v1 wire).
+# Clean-room: authored for cyber-llama from published algorithms, standard mathematics, public specifications and concept-level design notes; no third-party or sibling-repository code copied (NOTICE.cyber.md section 2).
+# Provenance note: author declaration observed on disk; not an independent legal attestation.
+# LSan suppressions for the PTQ Vulkan tool.
+#
+# The only leaks reported are driver-global allocations made by the Mesa RADV
+# driver / Vulkan loader at device creation and kept until process exit. They
+# contain no frame from kv_polar_gpu.cpp or kv_polar_codec.cpp. Anything from
+# the application itself is NOT suppressed and must fail the run.
+leak:libvulkan.so
+leak:libvulkan_radeon.so
+leak:libLLVM
+leak:libdrm
+leak:libgbm

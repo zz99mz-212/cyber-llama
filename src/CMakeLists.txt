@@ -1,0 +1,258 @@
+llama_add_compile_flags()
+
+#
+# libraries
+#
+
+# llama
+
+file(GLOB LLAMA_MODELS_SOURCES "models/*.cpp")
+
+add_library(llama
+            ../include/llama.h
+            llama.cpp
+            cyber_llama_ext.cpp
+            cyber/kv_engine.cpp
+            cyber/beyond_ar.cpp
+            cyber/native_physics.cpp
+            cyber/hpc_vulkan.cpp
+            cyber/long_horizon_kv.cpp
+            cyber/vulkan_scheduler.cpp
+            cyber/looped_transformer.cpp
+            cyber/mps_kv.cpp
+            cyber/latent_geometry.cpp
+            cyber/activation_pruning.cpp
+            cyber/activation_patch.cpp
+            cyber/attribution.cpp
+            cyber/adapter_runtime.cpp
+            cyber/adaptive_halt.cpp
+            cyber/autotuner.cpp
+            cyber/cache_policy.cpp
+            cyber/calibration.cpp
+            cyber/chat_template.cpp
+            cyber/context_compiler.cpp
+            cyber/compressed_attention.cpp
+            cyber/compressed_multihop_runner.cpp
+            cyber/context_selector.cpp
+            cyber/dynamic_arch.cpp
+            cyber/decode_stack.cpp
+            cyber/distill_loader.cpp
+            cyber/distill_trainer.cpp
+            cyber/embedding_bridge.cpp
+            cyber/episodic_memory.cpp
+            cyber/eval_tasks.cpp
+            cyber/eval_runner.cpp
+            cyber/experience_store.cpp
+            cyber/expert_router.cpp
+            cyber/floquet_scheduler.cpp
+            cyber/full_weight_loop_controller.cpp
+            cyber/full_weight_multihop_stage.cpp
+            cyber/fuzzy_prefix_cache.cpp
+            cyber/gguf_probe.cpp
+            cyber/grammar_guard.cpp
+            cyber/hop_compiler.cpp
+            cyber/hybrid_state.cpp
+            cyber/inference_trace.cpp
+            cyber/interference_attention.cpp
+            cyber/knowledge_router.cpp
+            cyber/kv_arena.cpp
+            cyber/kv_attention_eval.cpp
+            cyber/kv_autoencoder.cpp
+            cyber/kv_bridge.cpp
+            cyber/kv_cache_store.cpp
+            cyber/kv_cache_integrated.cpp
+            cyber/kv_capture_adapter.cpp
+            cyber/kv_codec_guard.cpp
+            cyber/kv_codec_registry.cpp
+            cyber/kv_codec_showdown.cpp
+            cyber/kv_codec_timing.cpp
+            cyber/kv_compressed_dot.cpp
+            cyber/kv_quality_eval.cpp
+            cyber/kv_quant_ladder.cpp
+            cyber/kv_recompute.cpp
+            cyber/kv_session_isolator.cpp
+            cyber/kv_compression_tuner.cpp
+            cyber/kv_compression_stack.cpp
+            cyber/kv_delta_codec.cpp
+            cyber/kv_dictionary_codec.cpp
+            cyber/kv_entropy_codec.cpp
+            cyber/kv_error_compensation.cpp
+            cyber/kv_head_sharing.cpp
+            cyber/kv_joint_policy.cpp
+            cyber/kv_lattice_codec.cpp
+            cyber/kv_mixed_precision_codec.cpp
+            cyber/kv_polar_codec.cpp
+            cyber/kv_pq_codec.cpp
+            cyber/kv_outlier_codec.cpp
+            cyber/kv_geometry_planner.cpp
+            cyber/kv_policy_classifier.cpp
+            cyber/kv_cross_layer.cpp
+            cyber/kv_rot_entropy_codec.cpp
+            cyber/kv_rotation_calibrator.cpp
+            cyber/kv_tensor_train_codec.cpp
+            cyber/latent_search.cpp
+            cyber/layer_skip.cpp
+            cyber/lifecycle.cpp
+            cyber/load_simulator.cpp
+            cyber/logit_pipeline.cpp
+            cyber/long_context_eval.cpp
+            cyber/lora_delta.cpp
+            cyber/metrics.cpp
+            cyber/model_adapter.cpp
+            cyber/model_catalog.cpp
+            cyber/model_ensemble.cpp
+            cyber/model_file_guard.cpp
+            cyber/model_hot_reload.cpp
+            cyber/model_onboarding.cpp
+            cyber/model_provenance.cpp
+            cyber/model_registry_runtime.cpp
+            cyber/model_tier_router.cpp
+            cyber/multi_hop.cpp
+            cyber/multimodal_bridge.cpp
+            cyber/native_reasoner.cpp
+            cyber/nextgen_eval.cpp
+            cyber/nextgen_orchestrator.cpp
+            cyber/physics_steer.cpp
+            cyber/plasma_scheduler.cpp
+            cyber/prefix_tree.cpp
+            cyber/qmatvec.cpp
+            cyber/refinement_loop.cpp
+            cyber/kv_sensitivity_allocator.cpp
+            cyber/prompt_firewall.cpp
+            cyber/reason_core.cpp
+            cyber/reason_modes.cpp
+            cyber/reasoning_protocol.cpp
+            cyber/request_queue.cpp
+            cyber/resource_planner.cpp
+            cyber/roofline.cpp
+            cyber/rope_context.cpp
+            cyber/runtime_profiles.cpp
+            cyber/sampling_policy.cpp
+            cyber/scientific_discovery.cpp
+            cyber/search_planner.cpp
+            cyber/self_consistency.cpp
+            cyber/server_kv_options.cpp
+            cyber/shard_kv.cpp
+            cyber/spectral_tensor_kv.cpp
+            cyber/semantic_cache.cpp
+            cyber/sheaf_evidence.cpp
+            cyber/spectral_kernels.cpp
+            cyber/sptk_codec.cpp
+            cyber/ssm_kernel.cpp
+            cyber/str_kv_codec.cpp
+            cyber/kv_cache_seam.cpp
+            cyber/strategy_bench.cpp
+            cyber/thermal_power_governor.cpp
+            cyber/token_codec.cpp
+            cyber/tool_call_parser.cpp
+            cyber/tool_loop.cpp
+            cyber/tool_sandbox.cpp
+            cyber/tunneling_search.cpp
+            cyber/verifier_cascade.cpp
+            cyber/web_evidence.cpp
+            cyber/weight_merge.cpp
+            cyber/weight_mobilizer.cpp
+            cyber/working_memory.cpp
+            cyber/workspace_distill.cpp
+            cyber/draft_speculator.cpp
+            cyber/embedding_compress.cpp
+            cyber/http_stream.cpp
+            cyber/model_shard_plan.cpp
+            cyber/pipeline_parallel.cpp
+            cyber/privacy_filter.cpp
+            cyber/program_synthesis.cpp
+            cyber/query_planner.cpp
+            cyber/receipt_ledger.cpp
+            cyber/session_snapshot.cpp
+            cyber/weight_codec.cpp
+            cyber/fleet_conformance.cpp
+            cyber/full_reasoning_pipeline.cpp
+            cyber/gguf_vocab.cpp
+            cyber/inference_engine.cpp
+            cyber/kv_attention_policy.cpp
+            cyber/kv_feature_extractor.cpp
+            cyber/kv_feature_policy_bridge.cpp
+            cyber/kv_fp8_codec.cpp
+            cyber/kv_lloyd_max_codec.cpp
+            cyber/kv_paged_compressed.cpp
+            cyber/weight_quant_calibrator.cpp
+            cyber/implicit_loop_solver.cpp
+            cyber/kv_attention_runtime.cpp
+            cyber/kv_rvq_codec.cpp
+            cyber/latent_loop_search.cpp
+            cyber/multi_timescale_loop.cpp
+            cyber/loop_latent_steer.cpp
+            cyber/loop_kv_memory_bus.cpp
+            cyber/loop_lowrank_modulator.cpp
+            cyber/loop_adapter_bank.cpp
+            cyber/loop_aware_distill.cpp
+            cyber/loop_architecture_benchmark.cpp
+            cyber/loop_stability_analyzer.cpp
+            cyber/kv_calibrated_hybrid.cpp
+            cyber/server_scheduler_adapter.cpp
+            cyber/server_reasoning_adapter.cpp
+            cyber/server_reasoning_runtime.cpp
+            cyber/adaptive_loop_policy.cpp
+            cyber/loop_layer_allocator.cpp
+            cyber/kv_direct_attention_adapters.cpp
+            cyber/server_kv_runtime_bridge.cpp
+            cyber/nextgen_loop_orchestrator.cpp
+            cyber/loop_speculative_depth.cpp
+            cyber/cognitive_control_plane.cpp
+            cyber/cognitive_control_phase2.cpp
+            cyber/cognitive_control_phase2_c2.cpp
+            cyber/cognitive_control_phase2_c3.cpp
+            cyber/homeostatic_arch_controller.cpp
+            cyber/homeostatic_runtime_adapter.cpp
+            cyber/implicit_loop_solver_phase2.cpp
+            cyber/loopfree_multihop_runtime.cpp
+            cyber/memory_chain_router.cpp
+            cyber/tool_loop_exec_runtime.cpp
+            cyber/tool_scratchpad_runtime.cpp
+            llama-adapter.cpp
+            llama-arch.cpp
+            llama-batch.cpp
+            llama-chat.cpp
+            llama-context.cpp
+            llama-cparams.cpp
+            llama-grammar.cpp
+            llama-graph.cpp
+            llama-hparams.cpp
+            llama-impl.cpp
+            llama-io.cpp
+            llama-kv-cache.cpp
+            llama-kv-cache-iswa.cpp
+            llama-memory.cpp
+            llama-memory-hybrid.cpp
+            llama-memory-hybrid-iswa.cpp
+            llama-memory-recurrent.cpp
+            llama-mmap.cpp
+            llama-model-loader.cpp
+            llama-model-saver.cpp
+            llama-model.cpp
+            llama-quant.cpp
+            llama-sampler.cpp
+            llama-vocab.cpp
+            unicode-data.cpp
+            unicode.cpp
+            unicode.h
+            ${LLAMA_MODELS_SOURCES}
+            )
+
+set_target_properties(llama PROPERTIES
+    VERSION ${LLAMA_INSTALL_VERSION}
+    SOVERSION 0
+    MACHO_CURRENT_VERSION 0 # keep macOS linker from seeing oversized version number
+)
+
+target_include_directories(llama PRIVATE .)
+target_include_directories(llama PUBLIC ../include)
+target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
+
+target_link_libraries(llama PUBLIC ggml)
+
+if (BUILD_SHARED_LIBS)
+    set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_compile_definitions(llama PRIVATE LLAMA_BUILD)
+    target_compile_definitions(llama PUBLIC  LLAMA_SHARED)
+endif()

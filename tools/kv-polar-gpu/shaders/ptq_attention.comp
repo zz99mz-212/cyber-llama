@@ -1,0 +1,41 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// Provenance-Declaration: cyber-llama fork addition (commit 128a487c7, module kv_polar_gpu; rights MIT-llama-fork; base LICENSE MIT, NOTICE.cyber.md).
+// Origin: standard-engineering (Vulkan compute decoder tool for the PTQ v1 wire).
+// Clean-room: authored for cyber-llama from published algorithms, standard mathematics, public specifications and concept-level design notes; no third-party or sibling-repository code copied (NOTICE.cyber.md section 2).
+// Provenance note: author declaration observed on disk; not an independent legal attestation.
+// PTQ v1 attention proxy (Vulkan compute): scores = K K^T / sqrt(dim).
+//
+// K is the GPU-dequantized key matrix (tokens x dim, one head). One invocation
+// per (i, j) score element; f32 dot product accumulation. The host computes
+// softmax / KL from this matrix against the f32 CPU twin and the f64 reference.
+//
+// CLASSICAL ONLY.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Km     { float K[]; };
+layout(std430, binding = 1) writeonly buffer Score { float scores[]; };
+layout(std430, binding = 2) buffer Flags           { uint flags[]; };
+
+layout(push_constant) uniform PC {
+    uint tokens;
+    uint dim;
+    float inv_sqrt_d;
+} pc;
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    uint total = pc.tokens * pc.tokens;
+    if (id >= total) return;
+    uint i = id / pc.tokens;
+    uint j = id % pc.tokens;
+    float acc = 0.0;
+    for (uint k = 0u; k < pc.dim; ++k) {
+        precise float term = K[i * pc.dim + k] * K[j * pc.dim + k];
+        acc = acc + term;
+    }
+    float s = acc * pc.inv_sqrt_d;
+    scores[id] = s;
+    if (isnan(s) || isinf(s)) atomicOr(flags[0], 1u);
+}

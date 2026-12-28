@@ -1,0 +1,121 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// Provenance-Declaration: cyber-llama fork addition (commit 128a487c7, module kv_polar_gpu; rights MIT-llama-fork; base LICENSE MIT, NOTICE.cyber.md).
+// Origin: standard-engineering (Vulkan compute decoder tool for the PTQ v1 wire).
+// Clean-room: authored for cyber-llama from published algorithms, standard mathematics, public specifications and concept-level design notes; no third-party or sibling-repository code copied (NOTICE.cyber.md section 2).
+// Provenance note: author declaration observed on disk; not an independent legal attestation.
+// PTQ v1 block dequantizer (Vulkan compute).
+//
+// One invocation per block. The host has already validated the envelope with
+// ptq_wire_spans() and built two per-block prefix tables (meta_off, code_off)
+// from the wire's own metadata stream, so this shader walks the wire exactly
+// as the CPU decoder does: read the per-block metadata record, extract the
+// LSB-first packed codes, dequantize (scalar / residual / raw) into the
+// rotated-domain f32 buffer.
+//
+// CLASSICAL ONLY: uniform scalar dequantization, no quantum algorithm.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Wire    { uint wire[]; };
+layout(std430, binding = 1) readonly buffer MetaOff { uint meta_off[]; };
+layout(std430, binding = 2) readonly buffer CodeOff { uint code_off[]; };
+layout(std430, binding = 3) writeonly buffer RotBuf { float rot[]; };
+layout(std430, binding = 4) buffer Flags            { uint flags[]; };
+
+layout(push_constant) uniform PC {
+    uint block_size;
+    uint elements;
+    uint blocks;
+} pc;
+
+uint byte_at(uint off) {
+    return (wire[off >> 2] >> ((off & 3u) * 8u)) & 0xFFu;
+}
+
+uint u32_at(uint off) {
+    return byte_at(off) | (byte_at(off + 1u) << 8) |
+           (byte_at(off + 2u) << 16) | (byte_at(off + 3u) << 24);
+}
+
+uint u16_at(uint off) {
+    return byte_at(off) | (byte_at(off + 1u) << 8);
+}
+
+float bf16_at(uint off) {
+    return uintBitsToFloat(u16_at(off) << 16);
+}
+
+// LSB-first extraction, identical to get_code() in the CPU codec.
+uint get_code(uint base, uint index, uint bits) {
+    uint bit = index * bits;
+    uint b = base + (bit >> 3);
+    uint off = bit & 7u;
+    uint v = byte_at(b);
+    if (off + bits > 8u) v |= byte_at(b + 1u) << 8;
+    return (v >> off) & ((1u << bits) - 1u);
+}
+
+// Identical arithmetic to dequant_value(): separate multiply and add
+// (the repository builds with -ffp-contract=off).
+float dequant(uint code, uint bits, bool asym, float scale, float zero) {
+    if (asym) {
+        precise float p = float(code) * scale;
+        precise float r = p + zero;
+        return r;
+    }
+    int qmax = int((1u << (bits - 1u)) - 1u);
+    return float(int(code) - qmax) * scale;
+}
+
+void main() {
+    uint bi = gl_GlobalInvocationID.x;
+    if (bi >= pc.blocks) return;
+    uint start = bi * pc.block_size;
+    uint count = min(pc.block_size, pc.elements - start);
+    uint mo = meta_off[bi];
+    uint co = code_off[bi];
+
+    uint tb = byte_at(mo);
+    mo += 1u;
+    uint tag = tb & 3u;
+    uint bits1 = (tb >> 2) & 15u;
+    bool has_res = (tb & 64u) != 0u;
+    bool asym = (tb & 128u) != 0u;
+
+    if (tag == 2u) { // raw f32 block, rotated order
+        for (uint i = 0u; i < count; ++i) {
+            float f = uintBitsToFloat(u32_at(co + i * 4u));
+            rot[start + i] = f;
+            if (isnan(f) || isinf(f)) atomicOr(flags[0], 1u);
+        }
+        return;
+    }
+
+    float scale1 = bf16_at(mo);
+    mo += 2u;
+    float zero1 = 0.0;
+    if (asym) {
+        zero1 = bf16_at(mo);
+        mo += 2u;
+    }
+    uint bits2 = 0u;
+    float scale2 = 0.0;
+    if (has_res) {
+        bits2 = byte_at(mo);
+        mo += 1u;
+        scale2 = bf16_at(mo);
+        mo += 2u;
+    }
+
+    uint c1 = (count * bits1 + 7u) / 8u;
+    for (uint i = 0u; i < count; ++i) {
+        float v = dequant(get_code(co, i, bits1), bits1, asym, scale1, zero1);
+        if (has_res) {
+            float r = dequant(get_code(co + c1, i, bits2), bits2, false, scale2, 0.0);
+            v += r;
+        }
+        rot[start + i] = v;
+        if (isnan(v) || isinf(v)) atomicOr(flags[0], 1u);
+    }
+}

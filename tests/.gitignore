@@ -1,0 +1,12 @@
+*
+!*.*
+!snapshots/
+!snapshots/meta_offline/
+!snapshots/meta_offline/*.json
+!snapshots/meta_offline/*.py
+!snapshots/meta_offline/*.md
+*.o
+ggml-common.h
+**/*.swp
+!peg-parser
+!cyber/

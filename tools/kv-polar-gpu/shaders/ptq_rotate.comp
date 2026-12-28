@@ -1,0 +1,45 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// Provenance-Declaration: cyber-llama fork addition (commit 128a487c7, module kv_polar_gpu; rights MIT-llama-fork; base LICENSE MIT, NOTICE.cyber.md).
+// Origin: standard-engineering (Vulkan compute decoder tool for the PTQ v1 wire).
+// Clean-room: authored for cyber-llama from published algorithms, standard mathematics, public specifications and concept-level design notes; no third-party or sibling-repository code copied (NOTICE.cyber.md section 2).
+// Provenance note: author declaration observed on disk; not an independent legal attestation.
+// PTQ v1 inverse rotation (Vulkan compute): x_row = R^T y_row.
+//
+// R is the CPU-built orthogonal rotation (ptq_make_rotation, read-only), one
+// dim x dim matrix per head. One invocation per output element
+// (row-head, j); accumulates sum_i R[i][j] * y[i] in f32.
+//
+// CLASSICAL ONLY.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Rm    { float R[]; };
+layout(std430, binding = 1) readonly buffer Yin   { float Y[]; };
+layout(std430, binding = 2) writeonly buffer Xout { float X[]; };
+layout(std430, binding = 3) buffer Flags          { uint flags[]; };
+
+layout(push_constant) uniform PC {
+    uint dim;
+    uint heads;
+    uint total; // rows * heads * dim
+} pc;
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= pc.total) return;
+    uint j = id % pc.dim;
+    uint rh = id / pc.dim;
+    uint h = rh % pc.heads;
+    uint base = rh * pc.dim;
+    uint rb = h * pc.dim * pc.dim;
+    float acc = 0.0;
+    for (uint i = 0u; i < pc.dim; ++i) {
+        // precise: forbid FMA contraction so the reduction matches the
+        // documented mul+add CPU twin (the repo builds with -ffp-contract=off).
+        precise float term = R[rb + i * pc.dim + j] * Y[base + i];
+        acc = acc + term;
+    }
+    X[base + j] = acc;
+    if (isnan(acc) || isinf(acc)) atomicOr(flags[0], 1u);
+}
