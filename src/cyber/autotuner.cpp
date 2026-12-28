@@ -159,12 +159,14 @@ bool params_safe_for_telemetry(
 }
 
 double telemetry_score(const Telemetry & t) noexcept {
+
     const double latency_factor = 1.0 / (1.0 + t.latency_p95_ms / 1000.0);
     const double queue_factor = 1.0 / (1.0 + 0.02 * static_cast<double>(t.queue_depth));
     const double error_factor = 1.0 / (1.0 + 2.0 * static_cast<double>(t.error_count) +
                                              4.0 * static_cast<double>(t.safety_violations));
     const double kv_factor = 1.0 - 0.25 * clamp_d(t.kv_ratio, 0.0, 1.0);
-    double r = t.tokens_per_sec * latency_factor * queue_factor * error_factor * kv_factor;
+    const double throughput_product = latency_factor * queue_factor * error_factor * kv_factor;
+    double r = t.tokens_per_sec * throughput_product;
     if (!finite_d(r) || r < 0.0) r = 0.0;
     return clamp_d(r, 0.0, 1.0e6);
 }

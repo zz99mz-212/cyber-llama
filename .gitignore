@@ -164,3 +164,6 @@ a.out.*
 /tools/rx6600*/
 /tools/nextgen*/
 /tools/kv-live-model-eval/
+
+# runtime daemon state (harness) 
+.cyber/

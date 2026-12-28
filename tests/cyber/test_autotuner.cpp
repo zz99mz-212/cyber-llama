@@ -432,6 +432,44 @@ void test_static_baseline_nodata_parity() {
     CHECK(std::string(ok.execution_class).find("quantum") == std::string::npos);
 }
 
+void test_telemetry_score_formula_and_bounds() {
+    Telemetry t = base_valid_telemetry();
+    t.latency_p95_ms = 480.0;
+    t.queue_depth = 7;
+    t.error_count = 3;
+    t.safety_violations = 2;
+    t.kv_ratio = 0.6;
+    t.tokens_per_sec = 85.0;
+    const double latency_factor = 1.0 / (1.0 + t.latency_p95_ms / 1000.0);
+    const double queue_factor = 1.0 / (1.0 + 0.02 * static_cast<double>(t.queue_depth));
+    const double error_factor = 1.0 / (1.0 + 2.0 * static_cast<double>(t.error_count) +
+                                       4.0 * static_cast<double>(t.safety_violations));
+    const double kv_factor = 1.0 - 0.25 * t.kv_ratio;
+    const double expected = std::min(1.0e6, t.tokens_per_sec * latency_factor *
+                                                 queue_factor * error_factor * kv_factor);
+    CHECK(std::fabs(telemetry_score(t) - expected) < 1.0e-9);
+
+    Telemetry clamped = t;
+    clamped.kv_ratio = 2.5;
+    const double kv_clamped = 1.0 - 0.25 * 1.0;
+    const double expected_clamped =
+        std::min(1.0e6, clamped.tokens_per_sec * latency_factor * queue_factor *
+                            error_factor * kv_clamped);
+    CHECK(std::fabs(telemetry_score(clamped) - expected_clamped) < 1.0e-9);
+
+    Telemetry negative = t;
+    negative.tokens_per_sec = -5.0;
+    CHECK(telemetry_score(negative) == 0.0);
+
+    Telemetry nonfinite = t;
+    nonfinite.latency_p95_ms = std::numeric_limits<double>::quiet_NaN();
+    CHECK(telemetry_score(nonfinite) == 0.0);
+
+    Telemetry huge = t;
+    huge.tokens_per_sec = 1.0e9;
+    CHECK(telemetry_score(huge) == 1.0e6);
+}
+
 } // namespace
 
 int main() {
@@ -443,6 +481,7 @@ int main() {
     test_e_process_safety_breach_fallback();
     test_hysteresis_and_determinism();
     test_static_baseline_nodata_parity();
+    test_telemetry_score_formula_and_bounds();
     std::printf("passed=%d failed=%d\n", g_tr.passed, g_tr.failed);
     return g_tr.failed == 0 ? 0 : 1;
 }
