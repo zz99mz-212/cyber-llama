@@ -93,6 +93,10 @@ private:
     };
 
     std::mutex mutex;
+    /* Serializes load() calls so concurrent requests for the same model cannot
+     * both enter the unload-LRU path and evict the model that is already
+     * loading. */
+    std::mutex load_mutex;
     std::condition_variable cv;
     std::map<std::string, instance_t> mapping;
 
@@ -109,8 +113,9 @@ private:
 
     void update_meta(const std::string & name, const server_model_meta & meta);
 
-    // unload least recently used models if the limit is reached
-    void unload_lru();
+    // unload least recently used models if the limit is reached;
+    // `keep_name` (the model being loaded) is never selected as the victim
+    void unload_lru(const std::string & keep_name = std::string());
 
     // not thread-safe, caller must hold mutex
     void add_model(server_model_meta && meta);

@@ -495,17 +495,21 @@ std::vector<server_model_meta> server_models::get_all_meta() {
     return result;
 }
 
-void server_models::unload_lru() {
+void server_models::unload_lru(const std::string & keep_name) {
     if (base_params.models_max <= 0) {
         return; // no limit
     }
-    // remove one of the servers if we passed the models_max (least recently used - LRU)
+    // remove one of the servers if we passed the models_max (least recently used - LRU).
+    // Never evict the model this load is trying to bring up.
     std::string lru_model_name = "";
     int64_t lru_last_used = ggml_time_ms();
     size_t count_active = 0;
     {
         std::unique_lock<std::mutex> lk(mutex);
         for (const auto & m : mapping) {
+            if (m.first == keep_name) {
+                continue;
+            }
             if (m.second.meta.is_running()) {
                 count_active++;
                 if (m.second.meta.last_used < lru_last_used) {
@@ -532,7 +536,20 @@ void server_models::load(const std::string & name) {
     if (!has_model(name)) {
         throw std::runtime_error("model name=" + name + " is not found");
     }
-    unload_lru();
+    std::lock_guard<std::mutex> load_lock(load_mutex);
+    {
+        // A concurrent request for the same model may already be loading or
+        // finished loading. Returning here lets ensure_model_ready() wait for
+        // that load instead of calling unload_lru() and evicting it.
+        std::lock_guard<std::mutex> lk(mutex);
+        const auto it = mapping.find(name);
+        if (it != mapping.end() && it->second.meta.status != SERVER_MODEL_STATUS_UNLOADED) {
+            SRV_INF("model %s is already %s, not loading again\n", name.c_str(),
+                    server_model_status_to_string(it->second.meta.status).c_str());
+            return;
+        }
+    }
+    unload_lru(name);
 
     std::lock_guard<std::mutex> lk(mutex);
 
