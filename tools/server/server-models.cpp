@@ -518,37 +518,71 @@ void server_models::unload_lru(const std::string & keep_name) {
     if (base_params.models_max <= 0) {
         return; // no limit
     }
-    // remove one of the servers if we passed the models_max (least recently used - LRU).
-    // Never evict the model this load is trying to bring up.
-    std::string lru_model_name = "";
-    int64_t lru_last_used = ggml_time_ms();
-    size_t count_active = 0;
-    {
-        std::unique_lock<std::mutex> lk(mutex);
-        for (const auto & m : mapping) {
-            if (m.first == keep_name) {
-                continue;
-            }
-            if (m.second.meta.is_running()) {
-                count_active++;
-                if (m.second.meta.last_used < lru_last_used) {
-                    lru_model_name = m.first;
-                    lru_last_used = m.second.meta.last_used;
-                }
-            }
-        }
-    }
-    if (!lru_model_name.empty() && count_active >= (size_t)base_params.models_max) {
-        SRV_INF("models_max limit reached, removing LRU name=%s\n", lru_model_name.c_str());
-        unload(lru_model_name);
-        // wait for unload to complete
+    // Remove LRU models until we are under models_max. A victim is first
+    // marked draining (new requests for it wait), then we wait for its
+    // in-flight requests to finish, and only then unload it. The model being
+    // loaded (`keep_name`) and any model whose request is still running are
+    // never killed mid-flight.
+    for (;;) {
+        std::string victim;
         {
             std::unique_lock<std::mutex> lk(mutex);
-            cv.wait(lk, [this, &lru_model_name]() {
-                return mapping[lru_model_name].meta.status == SERVER_MODEL_STATUS_UNLOADED;
+            size_t count_active = 0;
+            int64_t lru_last_used = ggml_time_ms();
+            for (const auto & m : mapping) {
+                if (m.first == keep_name || m.first == victim) {
+                    continue;
+                }
+                if (m.second.meta.is_running()) {
+                    ++count_active;
+                    if (victim.empty() || m.second.meta.last_used < lru_last_used) {
+                        victim = m.first;
+                        lru_last_used = m.second.meta.last_used;
+                    }
+                }
+            }
+            if (count_active < (size_t)base_params.models_max || victim.empty()) {
+                return;
+            }
+            draining_models.insert(victim);
+            cv.wait(lk, [this, &victim]() {
+                const auto it = active_requests.find(victim);
+                const bool idle = it == active_requests.end() || it->second == 0;
+                const auto mit = mapping.find(victim);
+                const bool running = mit != mapping.end() && mit->second.meta.is_running();
+                return idle || !running;
             });
         }
+        SRV_INF("models_max limit reached, unloading drained LRU name=%s\n", victim.c_str());
+        unload(victim);
+        {
+            std::unique_lock<std::mutex> lk(mutex);
+            cv.wait(lk, [this, &victim]() {
+                const auto it = mapping.find(victim);
+                return it == mapping.end() ||
+                       it->second.meta.status == SERVER_MODEL_STATUS_UNLOADED;
+            });
+            draining_models.erase(victim);
+            cv.notify_all();
+        }
     }
+}
+
+void server_models::acquire_request(const std::string & name) {
+    std::unique_lock<std::mutex> lk(mutex);
+    cv.wait(lk, [this, &name]() {
+        return draining_models.find(name) == draining_models.end();
+    });
+    active_requests[name] += 1;
+}
+
+void server_models::release_request(const std::string & name) {
+    std::unique_lock<std::mutex> lk(mutex);
+    const auto it = active_requests.find(name);
+    if (it != active_requests.end() && it->second > 0) {
+        --it->second;
+    }
+    cv.notify_all();
 }
 
 void server_models::load(const std::string & name) {
@@ -863,6 +897,13 @@ server_http_res_ptr server_models::proxy_request(const server_http_req & req, co
             base_params.timeout_read,
             base_params.timeout_write
             );
+    auto inner_cleanup = std::move(proxy->cleanup);
+    proxy->cleanup = [this, name, inner = std::move(inner_cleanup)]() mutable {
+        if (inner) {
+            inner();
+        }
+        this->release_request(name);
+    };
     return proxy;
 }
 
@@ -939,13 +980,24 @@ static bool router_validate_model(std::string & name, server_models & models, bo
     }
     // resolve alias to canonical model name
     name = meta->name;
-    if (models_autoload) {
-        models.ensure_model_ready(name);
-    } else {
-        if (!meta->is_running()) {
-            res_err(res, format_error_response("model is not loaded", ERROR_TYPE_INVALID_REQUEST));
-            return false;
+    // Hold an in-flight lease across ensure/load/proxy so a concurrent model
+    // switch cannot evict this model while the request is active.
+    models.acquire_request(name);
+    try {
+        if (models_autoload) {
+            models.ensure_model_ready(name);
+        } else {
+            const auto fresh = models.get_meta(name);
+            if (!fresh.has_value() || !fresh->is_running()) {
+                models.release_request(name);
+                res_err(res, format_error_response("model is not loaded", ERROR_TYPE_INVALID_REQUEST));
+                return false;
+            }
         }
+    } catch (const std::exception & e) {
+        models.release_request(name);
+        res_err(res, format_error_response(e.what(), ERROR_TYPE_SERVER));
+        return false;
     }
     return true;
 }
@@ -993,7 +1045,13 @@ void server_models_routes::init_routes() {
         if (!router_validate_model(name, models, autoload, error_res)) {
             return error_res;
         }
-        return models.proxy_request(req, method, name, false);
+        try {
+            return models.proxy_request(req, method, name, false);
+        } catch (const std::exception & e) {
+            models.release_request(name);
+            res_err(error_res, format_error_response(e.what(), ERROR_TYPE_SERVER));
+            return error_res;
+        }
     };
 
     this->proxy_post = [this](const server_http_req & req) {
@@ -1005,7 +1063,13 @@ void server_models_routes::init_routes() {
         if (!router_validate_model(name, models, autoload, error_res)) {
             return error_res;
         }
-        return models.proxy_request(req, method, name, true); // update last usage for POST request only
+        try {
+            return models.proxy_request(req, method, name, true); // update last usage for POST request only
+        } catch (const std::exception & e) {
+            models.release_request(name);
+            res_err(error_res, format_error_response(e.what(), ERROR_TYPE_SERVER));
+            return error_res;
+        }
     };
 
     this->post_router_models_load = [this](const server_http_req & req) {

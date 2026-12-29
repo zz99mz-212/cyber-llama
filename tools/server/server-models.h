@@ -114,8 +114,14 @@ private:
     void update_meta(const std::string & name, const server_model_meta & meta);
 
     // unload least recently used models if the limit is reached;
-    // `keep_name` (the model being loaded) is never selected as the victim
+    // `keep_name` (the model being loaded) is never selected as the victim.
+    // A victim with in-flight requests is marked draining and waited on before
+    // it is unloaded, so an active request is never killed by a model switch.
     void unload_lru(const std::string & keep_name = std::string());
+
+    // in-flight request accounting (guarded by mutex)
+    std::map<std::string, uint32_t> active_requests;
+    std::set<std::string> draining_models;
 
     // not thread-safe, caller must hold mutex
     void add_model(server_model_meta && meta);
@@ -139,6 +145,12 @@ public:
     void load(const std::string & name);
     void unload(const std::string & name);
     void unload_all();
+
+    // In-flight request leases: acquire before ensuring/loading/proxying and
+    // release when the proxied response is destroyed. A model being drained
+    // for eviction blocks new leases until the drain completes.
+    void acquire_request(const std::string & name);
+    void release_request(const std::string & name);
 
     // update the status of a model instance (thread-safe)
     void update_status(const std::string & name, server_model_status status, int exit_code);
