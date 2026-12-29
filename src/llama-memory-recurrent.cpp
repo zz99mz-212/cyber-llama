@@ -78,7 +78,7 @@ llama_memory_recurrent::llama_memory_recurrent(
                  uint32_t   mem_size,
                  uint32_t   n_seq_max,
     const layer_filter_cb & filter) : hparams(model.hparams), n_seq_max(n_seq_max) {
-    const int32_t n_layer = hparams.n_layer;
+    const int32_t n_layer = hparams.n_layer_total();
 
     head = 0;
     size = mem_size;
@@ -843,7 +843,7 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
 }
 
 void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const {
-    const uint32_t n_layer = hparams.n_layer;
+    const uint32_t n_layer = hparams.n_layer_total();
 
     // ---- opt-in REC1 recurrent-state wire codec (default off) ----
     {
@@ -1123,7 +1123,7 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
             chunk_w != rcfg.recr_chunk_width ||
             codec_id != (uint32_t) rcfg.codec ||
             chunk_w < 8 || chunk_w > 512 || (chunk_w & (chunk_w - 1)) != 0 ||
-            n_layer != hparams.n_layer) {
+            n_layer != hparams.n_layer_total()) {
             LLAMA_LOG_ERROR("%s: REC1 header/config mismatch (fail-closed)\n", __func__);
             return false;
         }
@@ -1195,8 +1195,8 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
     uint32_t s_trans = first;
     io.read_to(&n_layer, sizeof(n_layer));
 
-    if (n_layer != hparams.n_layer) {
-        LLAMA_LOG_ERROR("%s: mismatched layer count (%u instead of %u)\n", __func__, n_layer, hparams.n_layer);
+    if (n_layer != hparams.n_layer_total()) {
+        LLAMA_LOG_ERROR("%s: mismatched layer count (%u instead of %u)\n", __func__, n_layer, hparams.n_layer_total());
         return false;
     }
     if (cell_count > size) {

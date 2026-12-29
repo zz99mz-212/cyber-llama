@@ -18,7 +18,7 @@ void llama_hparams::set_swa_pattern(uint32_t n_pattern, bool dense_first) {
 }
 
 bool llama_hparams::is_swa_any() const {
-    for (uint32_t il = 0; il < n_layer; ++il) {
+    for (uint32_t il = 0; il < n_layer_total(); ++il) {
         if (swa_layers[il]) {
             return true;
         }
@@ -28,7 +28,7 @@ bool llama_hparams::is_swa_any() const {
 }
 
 uint32_t llama_hparams::n_head(uint32_t il) const {
-    if (il < n_layer) {
+    if (il < n_layer_total()) {
         return n_head_arr[il];
     }
 
@@ -36,7 +36,7 @@ uint32_t llama_hparams::n_head(uint32_t il) const {
 }
 
 uint32_t llama_hparams::n_head_kv(uint32_t il) const {
-    if (il < n_layer) {
+    if (il < n_layer_total()) {
         return n_head_kv_arr[il];
     }
 
@@ -44,7 +44,7 @@ uint32_t llama_hparams::n_head_kv(uint32_t il) const {
 }
 
 uint32_t llama_hparams::n_ff(uint32_t il) const {
-    if (il < n_layer) {
+    if (il < n_layer_total()) {
         return n_ff_arr[il];
     }
 
@@ -63,7 +63,7 @@ uint32_t llama_hparams::n_gqa(uint32_t il) const {
 }
 
 uint32_t llama_hparams::n_rot(uint32_t il) const {
-    if (il < n_layer) {
+    if (il < n_layer_total()) {
         return is_swa(il) ? n_rot_swa : n_rot_full;
     }
 
@@ -85,7 +85,7 @@ uint32_t llama_hparams::n_embd_out() const {
 }
 
 uint32_t llama_hparams::n_embd_head_k(uint32_t il) const {
-    if (il < n_layer) {
+    if (il < n_layer_total()) {
         return is_swa(il) ? n_embd_head_k_swa : n_embd_head_k_full;
     }
 
@@ -93,7 +93,7 @@ uint32_t llama_hparams::n_embd_head_k(uint32_t il) const {
 }
 
 uint32_t llama_hparams::n_embd_head_v(uint32_t il) const {
-    if (il < n_layer) {
+    if (il < n_layer_total()) {
         return is_swa(il) ? n_embd_head_v_swa : n_embd_head_v_full;
     }
 
@@ -153,6 +153,13 @@ uint32_t llama_hparams::n_embd_v_gqa_max() const {
 }
 
 uint32_t llama_hparams::n_embd_r() const {
+    if (ssm_householder_count) {
+        // Dory 2.0: householders widen the conv input with (m+1) key blocks
+        const uint32_t conv_dim = ssm_householder_count * ssm_d_inner +
+            (ssm_householder_count + 1) * ssm_n_group * ssm_d_state;
+        return (ssm_d_conv > 0 ? ssm_d_conv - 1 : 0) * conv_dim;
+    }
+
     if (wkv_head_size != 0) {
         // for RWKV models
         return token_shift_count * n_embd;
@@ -177,6 +184,10 @@ uint32_t llama_hparams::n_embd_r() const {
 }
 
 uint32_t llama_hparams::n_embd_s() const {
+    if (ssm_householder_count) {
+        return ssm_d_state * (ssm_state_width ? ssm_state_width : ssm_d_state * ssm_n_group);
+    }
+
     if (wkv_head_size != 0) {
         // corresponds to RWKV's wkv_states size
         return n_embd * wkv_head_size;
@@ -194,11 +205,11 @@ uint32_t llama_hparams::n_embd_s() const {
 }
 
 bool llama_hparams::is_recurrent(uint32_t il) const {
-    if (il < n_layer) {
+    if (il < n_layer_total()) {
         return recurrent_layer_arr[il];
     }
 
-    GGML_ABORT("%s: il (%u) out of bounds (n_layer: %u)\n", __func__, il, n_layer);
+    GGML_ABORT("%s: il (%u) out of bounds (n_layer: %u)\n", __func__, il, n_layer_total());
 }
 
 uint32_t llama_hparams::n_pos_per_embd() const {
@@ -206,7 +217,7 @@ uint32_t llama_hparams::n_pos_per_embd() const {
 }
 
 bool llama_hparams::is_swa(uint32_t il) const {
-    if (il < n_layer) {
+    if (il < n_layer_total()) {
         return swa_layers[il];
     }
 
@@ -244,7 +255,7 @@ bool llama_hparams::has_kv(uint32_t il) const {
 uint32_t llama_hparams::n_layer_kv() const {
     uint32_t res = 0;
 
-    for (uint32_t il = 0; il < n_layer; ++il) {
+    for (uint32_t il = 0; il < n_layer_total(); ++il) {
         if (has_kv(il)) {
             res++;
         }

@@ -710,6 +710,11 @@ void llama_context::sched_reserve() {
                 if (n->op != GGML_OP_GATED_DELTA_NET) {
                     continue;
                 }
+                // Rectangular GDN is intentionally CPU/CUDA/Metal-only; running it on CPU
+                // while weights live on another device is expected, not a disable condition.
+                if (n->src[0]->ne[0] != n->src[2]->ne[0]) {
+                    continue;
+                }
                 ggml_backend_dev_t device_gdn = ggml_backend_get_device(ggml_backend_sched_get_tensor_backend(sched.get(), n));
 
                 GGML_ASSERT(strncmp(n->name, LLAMA_TENSOR_NAME_FGDN_AR "-", prefix_len) == 0);
@@ -749,6 +754,9 @@ void llama_context::sched_reserve() {
             for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
                 ggml_tensor * n = ggml_graph_node(gf, i);
                 if (n->op != GGML_OP_GATED_DELTA_NET) {
+                    continue;
+                }
+                if (n->src[0]->ne[0] != n->src[2]->ne[0]) {
                     continue;
                 }
                 ggml_backend_dev_t device_gdn = ggml_backend_get_device(ggml_backend_sched_get_tensor_backend(sched.get(), n));
@@ -2624,7 +2632,9 @@ void llama_context::output_reorder() {
 
 uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     uint32_t res = 0;
-    if (model.arch == LLM_ARCH_QWEN3NEXT || model.arch == LLM_ARCH_KIMI_LINEAR || model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE) {
+    if (model.arch == LLM_ARCH_DORY2) {
+        res = std::max<uint32_t>(n_tokens * 80, 64u * model.n_tensors());
+    } else if (model.arch == LLM_ARCH_QWEN3NEXT || model.arch == LLM_ARCH_KIMI_LINEAR || model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE) {
         res = std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     } else {
         res = std::max<uint32_t>(1024u, 8u*model.n_tensors());

@@ -502,6 +502,41 @@ struct llama_device {
     ggml_backend_dev_t dev;
 };
 
+// Dory 2.0 looped hybrid model state (physical weights + virtual layer map)
+struct llama_dory2_linear {
+    ggml_tensor * weight = nullptr;
+    ggml_tensor * bias   = nullptr;
+};
+
+struct llama_dory2_cond {
+    llama_dory2_linear gamma, beta, gate, adapter_gate;
+    ggml_tensor * adapter_up   = nullptr;
+    ggml_tensor * adapter_down = nullptr;
+};
+
+struct llama_dory2_state {
+    uint32_t n_input     = 0;
+    uint32_t n_recurrent = 0;
+    uint32_t n_output    = 0;
+    uint32_t n_loops     = 0;
+    uint32_t n_cond      = 0;
+    uint32_t max_loops   = 0;
+    uint32_t adapter_rank = 0;
+    uint32_t n_head       = 0;
+    uint32_t n_head_kv    = 0;
+    uint32_t n_ff         = 0;
+    uint32_t head_dim     = 0;
+    bool     input_mixing = false;
+    std::string pattern;
+    std::string cache_mode;
+    std::vector<uint32_t> physical;     // virtual layer -> physical block
+    std::vector<uint32_t> cache_layer;  // virtual layer -> canonical KV cache layer id
+    std::vector<llama_dory2_cond> cond; // indexed by physical block
+    llama_dory2_linear cond_up, cond_down, entry_gamma, entry_beta, exit_gate, input_mix, state_update;
+    ggml_tensor * entry_norm = nullptr;
+    ggml_tensor * state_alpha = nullptr;
+};
+
 struct llama_meta_device_get_split_state_userdata {
     size_t                     n_devices;
     const struct llama_model * model;
@@ -517,6 +552,7 @@ struct llama_model {
 
     llama_hparams hparams = {};
     llama_vocab   vocab;
+    llama_dory2_state dory2;
 
     // for classifier models
     std::vector<std::string> classifier_labels;
@@ -605,6 +641,14 @@ struct llama_model {
     uint64_t n_elements() const;
 
     void print_info() const;
+
+    // map a logical/virtual layer index to its physical weight block
+    uint32_t layer_physical(uint32_t il) const {
+        if (arch == LLM_ARCH_DORY2 && il < dory2.physical.size()) {
+            return dory2.physical[il];
+        }
+        return il;
+    }
 
     ggml_backend_dev_t dev_layer(int il) const;
     ggml_backend_dev_t dev_output() const;

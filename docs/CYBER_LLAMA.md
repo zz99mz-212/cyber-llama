@@ -57,9 +57,31 @@ scripts/launch_cyber_llama_router.sh --models-max 1 --reserve-mib 1024 --dev-mod
 
 Generated files:
 
-- `~/.config/cyber-llama/router/models/` — symlinks to discovered GGUFs
+- `~/.config/cyber-llama/router/models/` — symlinks to discovered GGUFs (sharded models
+  are linked as a managed subdirectory containing every shard)
 - `~/.config/cyber-llama/router/models.ini` — router presets, including per-model context size
 - `~/.config/cyber-llama/router/models.json` — manifest of models and chosen settings
+- `~/.config/cyber-llama/router/models.overrides.ini` (optional) — operator-tuned preset
+  overrides merged over auto-dial on every refresh. Sections use the model name; a `[*]`
+  section applies to all models before per-model sections. Example:
+
+```ini
+[*]
+threads = 4
+
+[Qwen3.5-9B-Q4_K_M]
+ctx-size = 73728
+reasoning-budget = 0
+parallel = 1
+```
+
+Overrides preserve any explicitly set option (`ctx-size`, `n-gpu-layers`, `parallel`,
+`reasoning-budget`, etc.) across router refreshes; delete the file or a section to return
+to auto-dialed defaults. Malformed override files fail before symlinks or presets are changed.
+
+Auto-dial uses a two-point `llama-fit-params` calibration when available to separate fixed
+recurrent/state memory from per-token KV memory (important for hybrid models such as
+Qwen3.5, Nemotron-H, LFM2 and Dory2.0) and has an architecture-aware analytic fallback.
 
 Quiet hours (`21:00–09:00` local) block local GPU launch unless `--dev-mode`,
 `--force-hour`, or `CYBER_LLAMA_ALLOW_SLEEP_WINDOW=1` is set.

@@ -622,6 +622,15 @@ ggml_backend_buffer_t ggml_backend_dev_buffer_from_host_ptr(ggml_backend_dev_t d
 
 bool ggml_backend_dev_supports_op(ggml_backend_dev_t device, const struct ggml_tensor * op) {
     GGML_ASSERT(device);
+    // Rectangular GDN (e.g. Dory 2.0) is only implemented by the CPU kernel in
+    // this tree (CUDA/Metal/Vulkan kernels still assume square S_k == S_v).
+    // Keep the op on CPU so GPU weight offload still works with CPU copies.
+    if (op->op == GGML_OP_GATED_DELTA_NET && op->src[0]->ne[0] != op->src[2]->ne[0] && device->reg != nullptr) {
+        const char * name = ggml_backend_reg_name(device->reg);
+        if (strcmp(name, "CPU") != 0) {
+            return false;
+        }
+    }
     return device->iface.supports_op(device, op);
 }
 

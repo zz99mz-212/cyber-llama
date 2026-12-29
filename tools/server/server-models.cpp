@@ -585,9 +585,24 @@ void server_models::release_request(const std::string & name) {
     cv.notify_all();
 }
 
-void server_models::load(const std::string & name) {
-    if (!has_model(name)) {
-        throw std::runtime_error("model name=" + name + " is not found");
+void server_models::load(const std::string & name_in) {
+    std::string name = name_in;
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        auto it = mapping.find(name);
+        if (it == mapping.end()) {
+            for (const auto & [key, inst] : mapping) {
+                if (inst.meta.aliases.count(name)) {
+                    name = inst.meta.name;
+                    it = mapping.find(name);
+                    break;
+                }
+            }
+        }
+        if (it == mapping.end()) {
+            throw std::runtime_error("model name=" + name_in + " is not found");
+        }
+        name = it->second.meta.name;
     }
     std::lock_guard<std::mutex> load_lock(load_mutex);
     {

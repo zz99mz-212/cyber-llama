@@ -42,7 +42,8 @@ struct llama_hparams {
 
     uint32_t n_ctx_train; // context size the model was trained on
     uint32_t n_embd;
-    uint32_t n_layer;
+    uint32_t n_layer;     // physical repeating blocks
+    uint32_t n_layer_all = 0; // total layers including virtual/looped layers (0 -> n_layer)
     int32_t n_layer_kv_from_start = -1; // if non-negative, the first n_layer_kv_from_start layers have KV cache
     uint32_t n_expert = 0;
     uint32_t n_expert_used = 0;
@@ -143,6 +144,8 @@ struct llama_hparams {
     uint32_t ssm_d_state = 0;
     uint32_t ssm_dt_rank = 0;
     uint32_t ssm_n_group = 0;
+    uint32_t ssm_householder_count = 0;
+    uint32_t ssm_state_width = 0; // total value width for rectangular recurrent states
 
     // for Kimi Linear KDA
     uint32_t n_embd_head_kda = 0;
@@ -246,6 +249,9 @@ struct llama_hparams {
     //   il == 3: swa
     //   etc ...
     void set_swa_pattern(uint32_t n_pattern, bool dense_first = false);
+
+    // total number of logical layers (virtual/looped layers for Dory 2.0)
+    uint32_t n_layer_total() const { return n_layer_all ? n_layer_all : n_layer; }
 
     // return true if one of the layers is SWA
     bool is_swa_any() const;

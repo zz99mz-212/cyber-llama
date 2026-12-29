@@ -171,6 +171,12 @@ def parse_gguf_metadata(path: Path) -> dict[str, Any]:
                 ".attention.key_length", ".attention.value_length",
                 ".attention.layer_indices", ".expert_count", ".name",
                 ".file_type", ".vocab_size", ".rope.freq_base",
+                ".attention.sliding_window", ".ssm.householder_count",
+                ".ssm.inner_size", ".ssm.state_size", ".ssm.time_step_rank",
+                ".ssm.group_count", ".ssm.conv_kernel",
+                ".input_layer_count", ".recurrent_layer_count",
+                ".output_layer_count", ".layer_pattern", ".num_loops",
+                ".recurrent_kv_cache_mode",
             )
             for _ in range(kv_count):
                 key = _read_string(fh, version).decode("utf-8", "replace")
@@ -202,6 +208,19 @@ def parse_gguf_metadata(path: Path) -> dict[str, Any]:
                 "value_length": values.get(f"{arch}.attention.value_length"),
                 "layer_indices": values.get(f"{arch}.attention.layer_indices"),
                 "expert_count": values.get(f"{arch}.expert_count"),
+                "sliding_window": values.get(f"{arch}.attention.sliding_window"),
+                "ssm_householder_count": values.get(f"{arch}.ssm.householder_count"),
+                "ssm_inner_size": values.get(f"{arch}.ssm.inner_size"),
+                "ssm_state_size": values.get(f"{arch}.ssm.state_size"),
+                "ssm_time_step_rank": values.get(f"{arch}.ssm.time_step_rank"),
+                "ssm_group_count": values.get(f"{arch}.ssm.group_count"),
+                "ssm_conv_kernel": values.get(f"{arch}.ssm.conv_kernel"),
+                "input_layer_count": values.get(f"{arch}.input_layer_count"),
+                "recurrent_layer_count": values.get(f"{arch}.recurrent_layer_count"),
+                "output_layer_count": values.get(f"{arch}.output_layer_count"),
+                "layer_pattern": values.get(f"{arch}.layer_pattern"),
+                "num_loops": values.get(f"{arch}.num_loops"),
+                "recurrent_kv_cache_mode": values.get(f"{arch}.recurrent_kv_cache_mode"),
                 "metadata_keys_seen": sorted(values.keys()),
             })
     except (OSError, GGUFError, struct.error) as exc:
@@ -353,6 +372,55 @@ def query_fit_params(fit_bin: Path, model: Path, ctx: int, parallel: int,
     return None
 
 
+def _dory2_analytic(gguf: dict[str, Any], kv_type: str) -> dict[str, Any]:
+    """Architecture-aware fallback for Dory 2.0 (hybrid looped Mamba/GDN)."""
+    arch = str(gguf.get("architecture") or "")
+    head_count = gguf.get("head_count") or 24
+    embd = gguf.get("embedding_length") or 3072
+    key_len = gguf.get("key_length") or max(1, int(embd) // max(1, int(head_count)))
+    val_len = gguf.get("value_length") or key_len
+    head_kv = gguf.get("head_count_kv")
+    nk = int(head_kv) if isinstance(head_kv, int) and head_kv > 0 else 8
+    pattern = gguf.get("layer_pattern")
+    n_input = int(gguf.get("input_layer_count") or 14)
+    n_rec = int(gguf.get("recurrent_layer_count") or 24)
+    n_out = int(gguf.get("output_layer_count") or 14)
+    loops = int(gguf.get("num_loops") or 1)
+    mode = str(gguf.get("recurrent_kv_cache_mode") or "per_loop")
+    if isinstance(pattern, str) and len(pattern) >= n_input + n_rec + n_out:
+        pat_in = pattern[:n_input]
+        pat_rec = pattern[n_input:n_input + n_rec]
+        pat_out = pattern[n_input + n_rec:n_input + n_rec + n_out]
+        star_in, star_rec, star_out = pat_in.count("*"), pat_rec.count("*"), pat_out.count("*")
+        m_in, m_rec, m_out = pat_in.count("M"), pat_rec.count("M"), pat_out.count("M")
+        if mode == "last_loop":
+            attn_layers = star_in + star_rec + star_out
+        else:
+            attn_layers = star_in + star_rec * loops + star_out
+        recr_layers = m_in + m_rec * loops + m_out
+    else:
+        attn_layers = max(1, int(gguf.get("block_count") or 1) // 3)
+        recr_layers = max(1, int(gguf.get("block_count") or 1) * 2 // 3)
+    per_elem = 1.0 if kv_type == "q8_0" else 2.0
+    kv_bytes_per_token = attn_layers * nk * (int(key_len) + int(val_len)) * per_elem * 1.05
+    # Fixed recurrent state memory (r + s, F32) per logical recurrent layer.
+    sk = int(gguf.get("ssm_state_size") or 64)
+    inner = int(gguf.get("ssm_inner_size") or int(embd))
+    m_house = int(gguf.get("ssm_householder_count") or 3)
+    group = int(gguf.get("ssm_group_count") or 8)
+    d_conv = int(gguf.get("ssm_conv_kernel") or 4)
+    conv_dim = m_house * inner + (m_house + 1) * group * sk
+    state_floats = sk * inner
+    conv_floats = max(0, d_conv - 1) * conv_dim
+    fixed_mib = recr_layers * (state_floats + conv_floats) * 4.0 / MIB
+    return {
+        "context_mib_per_token": kv_bytes_per_token / MIB,
+        "fixed_mib": fixed_mib,
+        "compute_mib": 160 if recr_layers <= 32 else 256,
+        "source": f"analytic-gguf-fallback:{arch}",
+    }
+
+
 def analytic_estimate(gguf: dict[str, Any], kv_type: str) -> dict[str, Any] | None:
     """Conservative fallback estimate when llama-fit-params is unavailable."""
     size = gguf.get("bytes") or 0
@@ -361,6 +429,16 @@ def analytic_estimate(gguf: dict[str, Any], kv_type: str) -> dict[str, Any] | No
         return None
     # Weights: include a small overhead (output/embedding buffers).
     model_mib = int(size / MIB * 1.05) + 64
+    arch = str(gguf.get("architecture") or "")
+    if arch == "dory2":
+        d = _dory2_analytic(gguf, kv_type)
+        return {
+            "model_mib": model_mib,
+            "context_mib_per_token": d["context_mib_per_token"],
+            "fixed_mib": d["fixed_mib"],
+            "compute_mib": d["compute_mib"],
+            "source": d["source"],
+        }
     head_kv = gguf.get("head_count_kv")
     if isinstance(head_kv, list):
         attn_layers = len(head_kv)
@@ -383,9 +461,29 @@ def analytic_estimate(gguf: dict[str, Any], kv_type: str) -> dict[str, Any] | No
     return {
         "model_mib": model_mib,
         "context_mib_per_token": kv_bytes_per_token / MIB,
+        "fixed_mib": 0.0,
         "compute_mib": 160 if block_count <= 32 else 256,
         "source": "analytic-gguf-fallback",
     }
+
+
+_HYBRID_ARCHS = {
+    "dory2", "lfm2", "lfm2moe", "nemotron_h", "nemotron_h_moe",
+    "qwen3next", "qwen35", "qwen35moe", "kimi_linear",
+    "mamba", "mamba2", "jamba", "falcon_h1", "plamo2", "granite_hybrid",
+}
+
+
+def is_hybrid_gguf(gguf: dict[str, Any]) -> bool:
+    arch = str(gguf.get("architecture") or "").lower()
+    if arch in _HYBRID_ARCHS:
+        return True
+    if gguf.get("ssm_inner_size") or gguf.get("layer_pattern"):
+        return True
+    head_kv = gguf.get("head_count_kv")
+    if isinstance(head_kv, list) and any(int(x) == 0 for x in head_kv):
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -458,8 +556,13 @@ def autodial(args: argparse.Namespace) -> dict[str, Any]:
 
     # Calibrate memory with llama-fit-params when available; this is a
     # no-allocation breakdown printed by the installed cyber-llama tool.
+    # A second probe separates fixed recurrent/state memory from per-token KV
+    # memory (hybrid models would otherwise be under-estimated at short ctx).
     fit_bin = Path(args.fit_bin)
     fit: dict[str, Any] | None = None
+    fit_cal: dict[str, Any] | None = None
+    fixed_mib = 0.0
+    cal_ctx: int | None = None
     probe_ctx = n_ctx_train if n_ctx_train >= 512 else 4096
     # Cap the probe at a reasonable size if a model claims an enormous context.
     if probe_ctx > 262144:
@@ -479,11 +582,32 @@ def autodial(args: argparse.Namespace) -> dict[str, Any]:
         model_mib = fit["model_mib"]
         compute_mib = fit["compute_mib"]
         fit_free_mib = fit["free_mib"]
-        if probe_ctx > 0:
-            ctx_mib_per_token = fit["context_mib"] / float(probe_ctx)
-        else:
-            ctx_mib_per_token = 0.0
+        ctx_mib_per_token = (fit["context_mib"] / float(probe_ctx)) if probe_ctx > 0 else 0.0
         memory_source = fit["source"]
+        # Calibrate fixed memory with a second smaller probe when possible.
+        cal_ctx = 4096 if probe_ctx > 4096 else max(512, probe_ctx // 2)
+        if probe_ctx > cal_ctx:
+            fit_cal = query_fit_params(fit_bin, model, cal_ctx, preferred_parallel,
+                                       batch, ubatch, kv_type)
+        if fit_cal is not None and cal_ctx is not None and probe_ctx > cal_ctx:
+            slope = (fit["context_mib"] - fit_cal["context_mib"]) / float(probe_ctx - cal_ctx)
+            if slope < 0.0:
+                slope = 0.0
+            fixed_candidate = fit_cal["context_mib"] - slope * cal_ctx
+            fixed_mib = fixed_candidate if fixed_candidate > 0.0 else 0.0
+            ctx_mib_per_token = slope
+            model_mib = max(fit["model_mib"], fit_cal["model_mib"])
+            compute_mib = max(fit["compute_mib"], fit_cal["compute_mib"])
+            fit_free_mib = min(fit["free_mib"], fit_cal["free_mib"])
+            rationale.append(
+                "memory_calibration: fixed=%.1fMiB slope=%.6fMiB/tok (ctx=%d..%d)" %
+                (fixed_mib, ctx_mib_per_token, cal_ctx, probe_ctx))
+        else:
+            cal_ctx = None
+            # Fallback to the analytic estimate for fixed state memory when the
+            # architecture is known to keep recurrent state.
+            if analytic is not None:
+                fixed_mib = float(analytic.get("fixed_mib", 0.0) or 0.0)
         if gpu_free_mib is None:
             gpu_free_mib = fit_free_mib
         else:
@@ -493,6 +617,7 @@ def autodial(args: argparse.Namespace) -> dict[str, Any]:
         model_mib = analytic["model_mib"]
         compute_mib = analytic["compute_mib"]
         ctx_mib_per_token = analytic["context_mib_per_token"]
+        fixed_mib = float(analytic.get("fixed_mib", 0.0) or 0.0)
         memory_source = analytic["source"]
         rationale.append("memory_breakdown=%s" % memory_source)
         nodata.append("NODATA:llama-fit-params-unavailable")
@@ -518,10 +643,14 @@ def autodial(args: argparse.Namespace) -> dict[str, Any]:
         "source": memory_source,
         "model_mib": model_mib,
         "compute_mib": compute_mib,
+        "fixed_mib": round(fixed_mib, 1),
         "context_mib_per_token": round(ctx_mib_per_token, 6),
         "vram_free_mib": gpu_free_mib,
         "vram_reserve_mib": reserve_mib,
     }
+    if cal_ctx is not None:
+        memory["calibration_ctx"] = cal_ctx
+        memory["probe_ctx"] = probe_ctx
     state = "OK:autodialed"
     ctx_cap = args.max_ctx if args.max_ctx and args.max_ctx > 0 else None
     target_full_ctx = n_ctx_train
@@ -539,7 +668,7 @@ def autodial(args: argparse.Namespace) -> dict[str, Any]:
         rationale.append("no GPU/Vulkan -> CPU-only ngl=0")
         if not gpu.get("present"):
             nodata.append("NODATA:no-gpu")
-    elif gpu_free_mib is None or ctx_mib_per_token <= 0 or model_mib <= 0:
+    elif gpu_free_mib is None or (ctx_mib_per_token <= 0 and fixed_mib <= 0) or model_mib <= 0:
         state = "NODATA:insufficient-memory-inputs"
         nodata.append("NODATA:autodial-memory")
     else:
@@ -548,9 +677,12 @@ def autodial(args: argparse.Namespace) -> dict[str, Any]:
             state = "NODATA:vram-reserve-exceeds-free"
             nodata.append("NODATA:vram-reserve-exceeds-free")
         else:
-            # Try to keep full offload (partial offload collapses on this card).
+            partial_offload = False
+            blocks = gguf.get("block_count")
+            blocks = blocks if isinstance(blocks, int) and blocks > 0 else 0
+            # Try to keep full offload (partial offload is slower on this card).
             full_ctx = target_full_ctx if target_full_ctx > 0 else probe_ctx
-            full_ctx_mib = ctx_mib_per_token * full_ctx
+            full_ctx_mib = fixed_mib + ctx_mib_per_token * full_ctx
             needed_full = model_mib + full_ctx_mib + compute_mib
             memory["full_ctx_needed_mib"] = round(needed_full, 1)
             memory["budget_mib"] = round(budget_mib, 1)
@@ -561,9 +693,12 @@ def autodial(args: argparse.Namespace) -> dict[str, Any]:
                     "full-context fits: needs=%.1fMiB <= budget=%.1fMiB" %
                     (needed_full, budget_mib))
             else:
-                avail_ctx = budget_mib - model_mib - compute_mib
-                max_ctx = int(avail_ctx / ctx_mib_per_token) if avail_ctx > 0 else 0
-                max_ctx = _round_down_ctx(max_ctx)
+                avail_ctx = budget_mib - model_mib - fixed_mib - compute_mib
+                if ctx_mib_per_token > 0:
+                    max_ctx = int(avail_ctx / ctx_mib_per_token) if avail_ctx > 0 else 0
+                    max_ctx = _round_down_ctx(max_ctx)
+                else:
+                    max_ctx = full_ctx if avail_ctx > 0 else 0
                 if max_ctx >= args.min_ctx:
                     if ctx_cap:
                         max_ctx = min(max_ctx, ctx_cap)
@@ -578,26 +713,30 @@ def autodial(args: argparse.Namespace) -> dict[str, Any]:
                 else:
                     # Not enough VRAM for full offload at min context; try
                     # partial offload based on per-layer estimate, else CPU.
-                    min_ctx_mib = ctx_mib_per_token * args.min_ctx
+                    min_ctx = args.min_ctx
+                    if n_ctx_train > 0:
+                        min_ctx = min(min_ctx, n_ctx_train)
+                    # Keep partial-offload context usable but bounded.
+                    min_ctx = max(512, min(min_ctx, 8192))
+                    min_ctx_mib = fixed_mib + ctx_mib_per_token * min_ctx
                     avail_weights = budget_mib - min_ctx_mib - compute_mib
-                    blocks = gguf.get("block_count")
-                    blocks = blocks if isinstance(blocks, int) and blocks > 0 else 0
                     ngl = 0
-                    if avail_weights > 0 and blocks > 0:
+                    if avail_weights > 0 and blocks > 0 and model_mib > 0:
                         ngl = int(blocks * (avail_weights / float(model_mib)))
                         ngl = max(0, min(blocks, ngl))
                     if ngl > 0:
                         selected["ngl"] = ngl
-                        selected["ctx"] = args.min_ctx
+                        selected["ctx"] = min_ctx
                         selected["ubatch"] = min(selected["ubatch"], 128)
+                        partial_offload = True
                         state = "OK:partial-offload-fallback"
                         rationale.append(
                             "partial offload ngl=%d/%d at min_ctx=%d (budget=%.1fMiB)" %
-                            (ngl, blocks, args.min_ctx, budget_mib))
+                            (ngl, blocks, min_ctx, budget_mib))
                         nodata.append("NODATA:partial-offload-slow-on-rx6600")
                     else:
                         selected["ngl"] = 0
-                        selected["ctx"] = args.min_ctx
+                        selected["ctx"] = min_ctx
                         selected["parallel"] = 1
                         selected["ubatch"] = min(selected["ubatch"], 128)
                         state = "OK:cpu-only-fallback"
@@ -605,10 +744,18 @@ def autodial(args: argparse.Namespace) -> dict[str, Any]:
                         nodata.append("NODATA:vram-budget-exhausted")
 
             # Choose parallel slots from headroom after the selected allocation.
-            ctx_mib = ctx_mib_per_token * max(1, selected["ctx"])
-            headroom = budget_mib - (model_mib + ctx_mib + compute_mib)
+            ctx_mib = fixed_mib + ctx_mib_per_token * max(1, selected["ctx"])
+            if partial_offload and blocks > 0:
+                eff_model_mib = model_mib * (selected["ngl"] / float(blocks))
+                memory["offloaded_model_mib"] = round(eff_model_mib, 1)
+                memory["cpu_offload_blocks"] = blocks - selected["ngl"]
+            else:
+                eff_model_mib = model_mib
+            headroom = budget_mib - (eff_model_mib + ctx_mib + compute_mib)
             memory["headroom_after_mib"] = round(headroom, 1)
-            if selected["ngl"] == 0:
+            if selected["ngl"] == 0 or partial_offload:
+                # Partial offload must stay single-slot to avoid duplicated
+                # recurrent/KV state above the measured VRAM budget.
                 parallel = 1
             elif headroom >= 1024:
                 parallel = preferred_parallel
@@ -643,6 +790,12 @@ def autodial(args: argparse.Namespace) -> dict[str, Any]:
             "embedding_length": gguf.get("embedding_length"),
             "head_count": gguf.get("head_count"),
             "head_count_kv": gguf.get("head_count_kv"),
+            "hybrid": is_hybrid_gguf(gguf),
+            "layer_pattern": gguf.get("layer_pattern"),
+            "num_loops": gguf.get("num_loops"),
+            "recurrent_layer_count": gguf.get("recurrent_layer_count"),
+            "recurrent_kv_cache_mode": gguf.get("recurrent_kv_cache_mode"),
+            "ssm_householder_count": gguf.get("ssm_householder_count"),
             "gguf_valid": bool(gguf.get("valid")),
             "gguf_error": gguf.get("error"),
         },

@@ -110,6 +110,16 @@ struct llm_build_rwkv7_base : public llm_graph_context {
 // models
 //
 
+struct llm_build_dory2 : public llm_build_delta_net_base {
+    llm_build_dory2(const llama_model & model, const llm_graph_params & params);
+private:
+    const llama_model & model;
+    ggml_tensor * build_linear(const llama_dory2_linear & layer, ggml_tensor * cur);
+    ggml_tensor * build_condition(float progress, float budget);
+    ggml_tensor * build_layer(llm_graph_input_mem_hybrid * inp, ggml_tensor * cur, ggml_tensor * condition, int il);
+    ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * cur, int il);
+};
+
 struct llm_build_afmoe : public llm_graph_context {
     llm_build_afmoe(const llama_model & model, const llm_graph_params & params);
 };
