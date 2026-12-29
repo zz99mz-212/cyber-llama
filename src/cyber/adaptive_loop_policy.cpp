@@ -944,14 +944,14 @@ Mode choose_mode(const TokenFeatures & f, const PolicyConfig & cfg,
 
 int32_t choose_depth(const TokenFeatures & f, const PolicyConfig & cfg,
                      double need, bool * hysteresis_adjusted) noexcept {
+
     const int32_t lo = cfg.min_depth;
     const int32_t hi = cfg.max_depth;
     const int32_t prior = clampi(f.prior_loops, lo, hi);
     const bool has_prior = f.prior_loops >= lo && f.prior_loops <= hi;
     const double span = static_cast<double>(hi - lo);
-    const int32_t raw =
-            clampi(lo + static_cast<int32_t>(std::lround(clampd(need, 0.0, 1.0) * span)),
-                   lo, hi);
+    const int32_t raw = clampi(lo + static_cast<int32_t>(std::lround(
+        clampd(need, 0.0, 1.0) * span)), lo, hi);
     int32_t depth = raw;
     if (has_prior) {
         if (raw > prior && need < cfg.hysteresis_increase) {
