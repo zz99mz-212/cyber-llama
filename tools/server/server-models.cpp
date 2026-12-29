@@ -14,6 +14,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <cstring>
+#include <cstdlib>
 #include <atomic>
 #include <chrono>
 #include <queue>
@@ -290,6 +291,24 @@ void server_models::load_models() {
     // server base preset from CLI args take highest precedence
     for (auto & [name, preset] : final_presets) {
         preset.merge(base_preset);
+    }
+
+    // Optional single-model pin for deployments with a one-model VRAM budget:
+    // keep only the named preset so every client and model discovery converge
+    // on one resident model instead of thrashing the LRU across task classes.
+    if (const char * pinned_env = std::getenv("CYBER_LLAMA_ROUTER_PIN_MODEL");
+        pinned_env != nullptr && pinned_env[0] != '\0') {
+        const std::string want = pinned_env;
+        const auto it = final_presets.find(want);
+        if (it == final_presets.end()) {
+            SRV_WRN("router pin model '%s' not found among %zu presets; keeping all models\n",
+                    want.c_str(), final_presets.size());
+        } else {
+            common_presets pinned;
+            pinned.emplace(want, it->second);
+            final_presets = std::move(pinned);
+            SRV_INF("router pinned to model %s\n", want.c_str());
+        }
     }
 
     // convert presets to server_model_meta and add to mapping
