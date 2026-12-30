@@ -6259,6 +6259,260 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
     // One stable gate id per HTTP request (also used for lifecycle accounting).
     const std::string cyber_request_id = completion_id;
 
+    // ---- Optional cyber scheduling / observability hints (Layer 1) ----
+    // Header hints win over JSON body hints. Parsing is best-effort: invalid or
+    // out-of-range optional hints are ignored or clamped and never fail the
+    // request. With no hints the effective priority stays at the default (1)
+    // and the request follows stock FIFO behavior.
+    struct cyber_sched_hints {
+        bool        any         = false;
+        int32_t     priority    = server_task::kPriorityDefault;
+        int32_t     deadline_ms = 0;
+        std::string session_id;
+        std::string prefix_key;
+        std::string task_class;
+    };
+    cyber_sched_hints hints;
+
+    auto sanitize_hint = [](const std::string & in) -> std::string {
+        std::string out;
+        out.reserve(std::min(in.size(), server_task::kMetadataMaxLen));
+        for (unsigned char c : in) {
+            if (out.size() >= server_task::kMetadataMaxLen) {
+                break;
+            }
+            if (c >= 0x20 && c < 0x7f) {
+                out.push_back(static_cast<char>(c));
+            } else if (c == '\t') {
+                out.push_back(' ');
+            }
+            // drop CR/LF and other control or non-ASCII bytes
+        }
+        size_t b = 0;
+        while (b < out.size() && out[b] == ' ') ++b;
+        size_t e = out.size();
+        while (e > b && out[e - 1] == ' ') --e;
+        if (b == 0 && e == out.size()) {
+            return out;
+        }
+        return out.substr(b, e - b);
+    };
+    auto clamp_hint_priority = [](int64_t v) -> int32_t {
+        if (v < server_task::kPriorityMin) {
+            return server_task::kPriorityMin;
+        }
+        if (v > server_task::kPriorityMax) {
+            return server_task::kPriorityMax;
+        }
+        return static_cast<int32_t>(v);
+    };
+    auto clamp_hint_deadline = [](int64_t v) -> int32_t {
+        if (v <= 0) {
+            return 0;
+        }
+        if (v > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+            return std::numeric_limits<int32_t>::max();
+        }
+        return static_cast<int32_t>(v);
+    };
+    auto parse_hint_int_string = [](const std::string & in, int64_t & out) -> bool {
+        size_t b = 0;
+        while (b < in.size() && (in[b] == ' ' || in[b] == '\t')) ++b;
+        size_t e = in.size();
+        while (e > b && (in[e - 1] == ' ' || in[e - 1] == '\t')) --e;
+        if (b == e) {
+            return false;
+        }
+        const std::string s = in.substr(b, e - b);
+        errno = 0;
+        char * end = nullptr;
+        const long long v = std::strtoll(s.c_str(), &end, 10);
+        if (end == s.c_str() || *end != '\0' || errno == ERANGE) {
+            return false;
+        }
+        out = static_cast<int64_t>(v);
+        return true;
+    };
+    auto parse_hint_json_int = [&parse_hint_int_string](const json & v, int64_t & out) -> bool {
+        try {
+            if (v.is_number_integer()) {
+                if (v.is_number_unsigned()) {
+                    const uint64_t u = v.get<uint64_t>();
+                    out = u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
+                        ? std::numeric_limits<int64_t>::max()
+                        : static_cast<int64_t>(u);
+                } else {
+                    out = v.get<int64_t>();
+                }
+                return true;
+            }
+            if (v.is_number_float()) {
+                const double d = v.get<double>();
+                if (!std::isfinite(d)) {
+                    return false;
+                }
+                if (d <= -9.0e18) {
+                    out = static_cast<int64_t>(-9000000000000000000LL);
+                } else if (d >= 9.0e18) {
+                    out = static_cast<int64_t>(9000000000000000000LL);
+                } else {
+                    out = static_cast<int64_t>(d);
+                }
+                return true;
+            }
+            if (v.is_string()) {
+                return parse_hint_int_string(v.get<std::string>(), out);
+            }
+        } catch (...) {
+        }
+        return false;
+    };
+    auto json_hint_string = [&data](const char * key, std::string & out) -> bool {
+        try {
+            if (!data.is_object() || !data.contains(key)) {
+                return false;
+            }
+            const auto & v = data.at(key);
+            if (!v.is_string()) {
+                return false;
+            }
+            out = v.get<std::string>();
+            return true;
+        } catch (...) {
+            return false;
+        }
+    };
+    auto header_hint = [&req](const char * name, std::string & out) -> bool {
+        // req.headers keys preserve wire casing; compare ASCII case-insensitively.
+        const size_t nlen = std::strlen(name);
+        for (const auto & kv : req.headers) {
+            if (kv.first.size() != nlen) {
+                continue;
+            }
+            bool eq = true;
+            for (size_t i = 0; i < nlen; ++i) {
+                unsigned char a = static_cast<unsigned char>(kv.first[i]);
+                unsigned char b = static_cast<unsigned char>(name[i]);
+                if (a >= 'A' && a <= 'Z') {
+                    a = static_cast<unsigned char>(a - 'A' + 'a');
+                }
+                if (b >= 'A' && b <= 'Z') {
+                    b = static_cast<unsigned char>(b - 'A' + 'a');
+                }
+                if (a != b) {
+                    eq = false;
+                    break;
+                }
+            }
+            if (eq) {
+                out = kv.second;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // JSON body hints first.
+    {
+        std::string raw;
+        if (json_hint_string("cyber_session_id", raw)) {
+            std::string v = sanitize_hint(raw);
+            if (!v.empty()) {
+                hints.session_id = std::move(v);
+                hints.any = true;
+            }
+        }
+        if (json_hint_string("cyber_prefix_key", raw)) {
+            std::string v = sanitize_hint(raw);
+            if (!v.empty()) {
+                hints.prefix_key = std::move(v);
+                hints.any = true;
+            }
+        }
+        if (json_hint_string("cyber_task_class", raw)) {
+            std::string v = sanitize_hint(raw);
+            if (!v.empty()) {
+                hints.task_class = std::move(v);
+                hints.any = true;
+            }
+        }
+        if (data.is_object()) {
+            try {
+                if (data.contains("priority") && !data.at("priority").is_null()) {
+                    int64_t v = 0;
+                    if (parse_hint_json_int(data.at("priority"), v)) {
+                        hints.priority = clamp_hint_priority(v);
+                        hints.any = true;
+                    }
+                }
+                if (data.contains("cyber_deadline_ms") &&
+                    !data.at("cyber_deadline_ms").is_null()) {
+                    int64_t v = 0;
+                    if (parse_hint_json_int(data.at("cyber_deadline_ms"), v)) {
+                        hints.deadline_ms = clamp_hint_deadline(v);
+                        hints.any = true;
+                    }
+                }
+            } catch (...) {
+            }
+        }
+    }
+    // HTTP header hints override JSON body hints (valid header only).
+    {
+        std::string raw;
+        if (header_hint("x-cyber-session-id", raw)) {
+            std::string v = sanitize_hint(raw);
+            if (!v.empty()) {
+                hints.session_id = std::move(v);
+                hints.any = true;
+            }
+        }
+        if (header_hint("x-cyber-prefix-key", raw)) {
+            std::string v = sanitize_hint(raw);
+            if (!v.empty()) {
+                hints.prefix_key = std::move(v);
+                hints.any = true;
+            }
+        }
+        if (header_hint("x-cyber-task-class", raw)) {
+            std::string v = sanitize_hint(raw);
+            if (!v.empty()) {
+                hints.task_class = std::move(v);
+                hints.any = true;
+            }
+        }
+        if (header_hint("x-cyber-priority", raw)) {
+            int64_t v = 0;
+            if (parse_hint_int_string(raw, v)) {
+                hints.priority = clamp_hint_priority(v);
+                hints.any = true;
+            }
+        }
+        if (header_hint("x-cyber-deadline-ms", raw)) {
+            int64_t v = 0;
+            if (parse_hint_int_string(raw, v)) {
+                hints.deadline_ms = clamp_hint_deadline(v);
+                hints.any = true;
+            }
+        }
+    }
+    if (hints.any) {
+        res->headers["X-Cyber-Priority"] = std::to_string(hints.priority);
+        res->headers["X-Cyber-Queue-Policy"] = "priority-fifo";
+        if (!hints.session_id.empty()) {
+            res->headers["X-Cyber-Session-Id"] = hints.session_id;
+        }
+        if (!hints.prefix_key.empty()) {
+            res->headers["X-Cyber-Prefix-Key"] = hints.prefix_key;
+        }
+        if (!hints.task_class.empty()) {
+            res->headers["X-Cyber-Task-Class"] = hints.task_class;
+        }
+        if (hints.deadline_ms > 0) {
+            res->headers["X-Cyber-Deadline-Ms"] = std::to_string(hints.deadline_ms);
+        }
+    }
+
     // Opt-in typed evidence / independent-verifier input. With the feature off
     // the fields are ignored exactly like any other unknown request field.
     cyber_llama::server_wiring::EvidenceInput cyber_evidence_input;
@@ -6306,7 +6560,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 n_predict_req > 0
                     ? static_cast<uint32_t>(std::min<int32_t>(n_predict_req, 1 << 20))
                     : 512u;
-            const int priority_req = json_value(data, "priority", 1);
+            // Effective priority (header > JSON, clamped 0..8) drives both the
+            // wiring gate and queue scheduling; stock default is 1.
+            const int priority_req = hints.priority;
             const int64_t now_us = ggml_time_us();
             const auto cyber_request_decision =
                 ctx_server.cyber_wiring->on_request(
@@ -6354,6 +6610,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     meta->logit_bias_eog,
                     data);
             task.id_slot = json_value(data, "id_slot", -1);
+
+            // Apply bounded scheduling metadata; child tasks inherit these in
+            // add_child(). Defaults keep no-hint requests byte-identical.
+            task.priority    = hints.priority;
+            task.session_id  = hints.session_id;
+            task.prefix_key  = hints.prefix_key;
+            task.deadline_ms = hints.deadline_ms;
+            task.task_class  = hints.task_class;
+            task.clamp_metadata();
 
             // OAI-compat
             task.params.res_type          = res_type;
@@ -6975,6 +7240,11 @@ void server_routes::init_routes() {
                 emit_metric("gauge",   "cyber_kv_resident_blocks_total", "Resident KV blocks total capacity", st.resident_blocks_total);
                 emit_metric("gauge",   "cyber_kv_resident_rel_error_max", "Max resident block relative Frobenius error", st.resident_rel_error_max);
             }
+
+            // Layer 1 priority-FIFO queue observability (always emitted; zero
+            // when no prioritized inference task has been enqueued).
+            emit_metric("counter", "cyber_llama_queue_priority_tasks_total", "Inference tasks enqueued with priority above default (1)", ctx_server.queue_tasks.priority_tasks_total());
+            emit_metric("gauge",   "cyber_llama_queue_max_priority", "Highest inference task priority observed (0 = none yet; default priority is 1)", ctx_server.queue_tasks.max_priority());
         }
 
         // cyber-llama server reasoning / request-lifecycle wiring metrics

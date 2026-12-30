@@ -3,7 +3,9 @@
 
 #include "log.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
 
 #define QUE_INF(fmt, ...) LOG_INF("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define QUE_WRN(fmt, ...) LOG_WRN("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -19,6 +21,72 @@
 // server_queue
 //
 
+// Control / non-inference tasks (NEXT_RESPONSE, CANCEL, METRICS, slot and
+// LoRA actions) must not be starved behind queued inference requests. They
+// sort above the highest user hint (kPriorityMax = 8). Their ordering among
+// themselves remains arrival-ordered (or front=push_front for cancels).
+static constexpr int32_t kQueueControlPriority = server_task::kPriorityMax + 1;
+
+static int32_t queue_effective_priority(const server_task & task) {
+    if (!task.is_inference_task()) {
+        return kQueueControlPriority;
+    }
+    return task.clamped_priority();
+}
+
+// Insert keeping the queue sorted by effective priority descending and, within
+// one priority, by arrival sequence ascending (stable FIFO). The scan is
+// bounded by the current queue length (the queue itself is the bounded set);
+// all-default-priority inference tasks take the push_back path in O(n) worst
+// case / O(1) when the tail already has >= priority, preserving legacy FIFO.
+// front=true keeps the legacy explicit push_front semantics for cancels.
+static void queue_insert_sorted(std::deque<server_task> & tasks, server_task && task, bool front) {
+    if (front) {
+        tasks.push_front(std::move(task));
+        return;
+    }
+    const int32_t  p = queue_effective_priority(task);
+    const uint64_t s = task.queue_seq;
+    size_t idx = 0;
+    const size_t n = tasks.size();
+    while (idx < n) {
+        const int32_t ep = queue_effective_priority(tasks[idx]);
+        if (ep < p) {
+            break;
+        }
+        if (ep == p && tasks[idx].queue_seq > s) {
+            break;
+        }
+        ++idx;
+    }
+    if (idx == n) {
+        tasks.push_back(std::move(task));
+    } else {
+        tasks.insert(tasks.begin() + static_cast<std::ptrdiff_t>(idx), std::move(task));
+    }
+}
+
+void server_queue::assign_seq_locked(server_task & task) {
+    if (task.queue_seq == 0) {
+        task.queue_seq = next_queue_seq++;
+    }
+}
+
+void server_queue::record_priority_locked(const server_task & task) {
+    if (!task.is_inference_task()) {
+        return;
+    }
+    const int32_t p = task.clamped_priority();
+    int32_t prev = max_priority_observed.load(std::memory_order_relaxed);
+    while (p > prev &&
+           !max_priority_observed.compare_exchange_weak(
+               prev, p, std::memory_order_relaxed)) {
+    }
+    if (p > server_task::kPriorityDefault) {
+        n_priority_tasks_total.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 int server_queue::post(server_task && task, bool front) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     GGML_ASSERT(task.id != -1);
@@ -28,11 +96,9 @@ int server_queue::post(server_task && task, bool front) {
     }
     const int task_id = task.id;
     QUE_DBG("new task, id = %d, front = %d\n", task_id, front);
-    if (front) {
-        queue_tasks.push_front(std::move(task));
-    } else {
-        queue_tasks.push_back(std::move(task));
-    }
+    assign_seq_locked(task);
+    record_priority_locked(task);
+    queue_insert_sorted(queue_tasks, std::move(task), front);
     time_last_task = ggml_time_ms();
     condition_tasks.notify_one();
     return task_id;
@@ -49,11 +115,9 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
             cleanup_pending_task(task.id_target);
         }
         QUE_DBG("new task, id = %d/%d, front = %d\n", task.id, (int) tasks.size(), front);
-        if (front) {
-            queue_tasks.push_front(std::move(task));
-        } else {
-            queue_tasks.push_back(std::move(task));
-        }
+        assign_seq_locked(task);
+        record_priority_locked(task);
+        queue_insert_sorted(queue_tasks, std::move(task), front);
     }
     time_last_task = ggml_time_ms();
     condition_tasks.notify_one();
@@ -63,7 +127,11 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
 void server_queue::defer(server_task && task) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     QUE_DBG("defer task, id = %d\n", task.id);
-    queue_tasks_deferred.push_back(std::move(task));
+    assign_seq_locked(task);
+    // Deferred tasks keep their original arrival sequence and are ordered by
+    // (priority desc, seq asc) so pop_deferred_task() can pick the most urgent
+    // and still preserve FIFO among equal priorities.
+    queue_insert_sorted(queue_tasks_deferred, std::move(task), false);
     time_last_task = ggml_time_ms();
     condition_tasks.notify_one();
 }
@@ -77,22 +145,30 @@ int server_queue::get_new_id() {
 void server_queue::pop_deferred_task(int id_slot) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     if (!queue_tasks_deferred.empty()) {
-        // try to find a task that uses the specified slot
+        // try to find a task that uses the specified slot; because the
+        // deferred queue is priority-sorted, the first match is the highest
+        // priority (and earliest-arriving among ties) for that slot
         bool found = false;
         for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
             if (it->id_slot == id_slot) {
                 QUE_DBG("pop deferred task (use slot %d), id_task = %d\n", id_slot, it->id);
-                queue_tasks.emplace_front(std::move(*it));
+                server_task moved = std::move(*it);
                 queue_tasks_deferred.erase(it);
+                // re-insert using the task's original queue_seq so priority
+                // ordering and FIFO among equals are preserved
+                queue_insert_sorted(queue_tasks, std::move(moved), false);
                 found = true;
                 break;
             }
         }
-        // if not tasks found using the slot, just pop the first deferred task (default behavior)
+        // if no tasks use the slot, pop the highest-priority deferred task
+        // (front of the priority-sorted deferred queue; with all-default
+        // priorities this is the earliest-arriving task, matching legacy FIFO)
         if (!found) {
             QUE_DBG("pop deferred task, id_task = %d\n", queue_tasks_deferred.front().id);
-            queue_tasks.emplace_front(std::move(queue_tasks_deferred.front()));
+            server_task moved = std::move(queue_tasks_deferred.front());
             queue_tasks_deferred.pop_front();
+            queue_insert_sorted(queue_tasks, std::move(moved), false);
         }
     }
     time_last_task = ggml_time_ms();

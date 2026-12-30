@@ -127,6 +127,25 @@ struct task_result_state {
 };
 
 struct server_task {
+    // Bounded scheduling metadata (cyber-llama Layer 1). Defaults preserve the
+    // stock behaviour: priority 1, empty hints, deadline 0 (none).
+    static constexpr int32_t kPriorityMin    = 0;
+    static constexpr int32_t kPriorityMax    = 8;
+    static constexpr int32_t kPriorityDefault = 1;
+    static constexpr size_t  kMetadataMaxLen  = 128;
+
+    // Higher value = more urgent. Clamped to [kPriorityMin, kPriorityMax].
+    int32_t priority = kPriorityDefault;
+    // Opaque bounded scheduling/observability hints.
+    std::string session_id;
+    std::string prefix_key;
+    // 0 = no deadline; otherwise non-negative milliseconds.
+    int32_t deadline_ms = 0;
+    std::string task_class;
+    // Internal monotonic queue arrival sequence assigned by server_queue
+    // (0 = not yet enqueued); used to keep FIFO order within one priority.
+    uint64_t queue_seq = 0;
+
     int id = -1; // to be filled by server_queue
 
     // TODO @ngxson : remove this field and implement a mapping task_id -> idx in the response_reader
@@ -171,6 +190,46 @@ struct server_task {
     server_task() = default;
 
     server_task(server_task_type type) : type(type) {}
+
+    int32_t clamped_priority() const {
+        if (priority < kPriorityMin) {
+            return kPriorityMin;
+        }
+        if (priority > kPriorityMax) {
+            return kPriorityMax;
+        }
+        return priority;
+    }
+
+    // Enforce the bounded metadata invariants defensively (the HTTP parser
+    // already sanitizes/truncates; this protects programmatic callers).
+    void clamp_metadata() {
+        priority = clamped_priority();
+        if (deadline_ms < 0) {
+            deadline_ms = 0;
+        }
+        if (session_id.size() > kMetadataMaxLen) {
+            session_id.resize(kMetadataMaxLen);
+        }
+        if (prefix_key.size() > kMetadataMaxLen) {
+            prefix_key.resize(kMetadataMaxLen);
+        }
+        if (task_class.size() > kMetadataMaxLen) {
+            task_class.resize(kMetadataMaxLen);
+        }
+    }
+
+    bool is_inference_task() const {
+        switch (type) {
+            case SERVER_TASK_TYPE_COMPLETION:
+            case SERVER_TASK_TYPE_EMBEDDING:
+            case SERVER_TASK_TYPE_RERANK:
+            case SERVER_TASK_TYPE_INFILL:
+                return true;
+            default:
+                return false;
+        }
+    }
 
     int32_t n_tokens() const {
         return tokens.size();
@@ -234,6 +293,13 @@ struct server_task {
         copy.type      = type;
         copy.tokens    = tokens.clone();
         copy.id_slot   = -1; // child tasks cannot specify slot
+
+        // child tasks inherit the parent's bounded scheduling metadata
+        copy.priority    = priority;
+        copy.session_id  = session_id;
+        copy.prefix_key  = prefix_key;
+        copy.deadline_ms = deadline_ms;
+        copy.task_class  = task_class;
 
         // use different sampling seed for each child
         // note: https://github.com/ggml-org/llama.cpp/pull/18700#discussion_r2675115723

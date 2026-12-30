@@ -42,6 +42,7 @@ THREADS_BATCH_EXPLICIT=0
 AUTO_DIAL=1
 AUTODIAL_WORKLOAD="balanced"
 AUTODIAL_MIN_CTX="4096"
+AUTODIAL_MIN_SLOT_CTX="${CYBER_LLAMA_AUTODIAL_MIN_SLOT_CTX:-32768}"
 AUTODIAL_RESERVE_MIB="1024"
 AUTODIAL_MAX_PARALLEL="8"
 PROFILE_OUT="${CYBER_LLAMA_PROFILE_OUT:-${XDG_CONFIG_HOME:-${HOME}/.config}/cyber-llama/runtime_profile.json}"
@@ -80,6 +81,7 @@ Options:
   --autodial-workload <balanced|chat|long_context|batch>  Auto-dial policy
   --reserve-mib <N>      VRAM headroom reserve for auto-dial (default: 1024)
   --autodial-min-ctx <N> Minimum context before partial/CPU fallback (default: 4096)
+  --autodial-min-slot-ctx <N> Minimum context tokens per parallel slot (default: 32768)
   --profile-out <path>   Persisted auto-dial profile path
   --vk-tuning            Export GGML_VK_ENABLE_MEMORY_PRIORITY=1 and
                          GGML_VK_ASYNC_USE_TRANSFER_QUEUE=1
@@ -275,6 +277,15 @@ while [[ $# -gt 0 ]]; do
             AUTODIAL_MIN_CTX="${1#*=}"
             shift
             ;;
+        --autodial-min-slot-ctx)
+            require_value "$1" "${2:-}"
+            AUTODIAL_MIN_SLOT_CTX="$2"
+            shift 2
+            ;;
+        --autodial-min-slot-ctx=*)
+            AUTODIAL_MIN_SLOT_CTX="${1#*=}"
+            shift
+            ;;
         --profile-out)
             require_value "$1" "${2:-}"
             PROFILE_OUT="$2"
@@ -376,6 +387,7 @@ is_pos_int "${THREADS}" || die "invalid --threads: ${THREADS} (expected positive
 is_pos_int "${THREADS_BATCH}" || die "invalid --threads-batch: ${THREADS_BATCH} (expected positive integer)"
 is_nonneg_int "${AUTODIAL_RESERVE_MIB}" || die "invalid --reserve-mib: ${AUTODIAL_RESERVE_MIB}"
 is_nonneg_int "${AUTODIAL_MIN_CTX}" || die "invalid --autodial-min-ctx: ${AUTODIAL_MIN_CTX}"
+is_pos_int "${AUTODIAL_MIN_SLOT_CTX}" || die "invalid --autodial-min-slot-ctx: ${AUTODIAL_MIN_SLOT_CTX} (expected positive integer)"
 case "${AUTODIAL_WORKLOAD}" in
     balanced|chat|long_context|batch) ;;
     *) die "invalid --autodial-workload: '${AUTODIAL_WORKLOAD}' (allowed: balanced, chat, long_context, batch)" ;;
@@ -476,6 +488,11 @@ fi
 
 # Always isolate RX 6600 (GPU0) from llvmpipe (GPU1).
 export GGML_VK_VISIBLE_DEVICES=0
+# Opt-in continuous-batching scheduler gates (user env overrides, including
+# =0 to disable, are preserved). Thermal sensor enforcement is not forced.
+export CYBER_LLAMA_SERVER_SCHEDULER="${CYBER_LLAMA_SERVER_SCHEDULER:-1}"
+export CYBER_LLAMA_NEXTGEN_SCHED="${CYBER_LLAMA_NEXTGEN_SCHED:-0}"
+export CYBER_LLAMA_SERVER_SCHEDULER_MAX_SLOTS="${CYBER_LLAMA_SERVER_SCHEDULER_MAX_SLOTS:-4}"
 if (( VK_TUNING == 1 )); then
     export GGML_VK_ENABLE_MEMORY_PRIORITY=1
     export GGML_VK_ASYNC_USE_TRANSFER_QUEUE=1
@@ -517,6 +534,7 @@ if (( AUTO_DIAL == 1 )); then
             --fit-bin "${FIT_BIN}"
             --workload "${AUTODIAL_WORKLOAD}"
             --min-ctx "${AUTODIAL_MIN_CTX}"
+            --min-slot-ctx "${AUTODIAL_MIN_SLOT_CTX}"
             --reserve-mib "${AUTODIAL_RESERVE_MIB}"
             --prefer-parallel "${PARALLEL}"
             --max-parallel "${AUTODIAL_MAX_PARALLEL}"
@@ -662,7 +680,8 @@ printf 'compute:          ngl=%s threads_decode=%s threads_prefill=%s batch=%s u
 if (( AUTO_DIAL == 1 )); then
     printf 'autodial:         state=%s profile=%s\n' "${AUTODIAL_STATE}" "${PROFILE_OUT}"
 fi
-printf 'env:              GGML_VK_VISIBLE_DEVICES=%s' "${GGML_VK_VISIBLE_DEVICES}"
+printf 'env:              GGML_VK_VISIBLE_DEVICES=%s CYBER_LLAMA_SERVER_SCHEDULER=%s CYBER_LLAMA_NEXTGEN_SCHED=%s CYBER_LLAMA_SERVER_SCHEDULER_MAX_SLOTS=%s' \
+    "${GGML_VK_VISIBLE_DEVICES}" "${CYBER_LLAMA_SERVER_SCHEDULER}" "${CYBER_LLAMA_NEXTGEN_SCHED}" "${CYBER_LLAMA_SERVER_SCHEDULER_MAX_SLOTS}"
 if (( VK_TUNING == 1 )); then
     printf ' GGML_VK_ENABLE_MEMORY_PRIORITY=%s GGML_VK_ASYNC_USE_TRANSFER_QUEUE=%s' \
         "${GGML_VK_ENABLE_MEMORY_PRIORITY}" "${GGML_VK_ASYNC_USE_TRANSFER_QUEUE}"

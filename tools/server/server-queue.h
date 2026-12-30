@@ -2,7 +2,9 @@
 
 #include "server-task.h"
 
+#include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <mutex>
 #include <vector>
@@ -18,7 +20,14 @@ private:
     bool req_stop_sleeping = false;
     int64_t time_last_task = 0;
 
-    // queues
+    // Monotonic arrival sequence for deterministic priority-FIFO ordering.
+    uint64_t next_queue_seq = 1;
+
+    // Observability counters (thread-safe; read by HTTP /metrics thread).
+    std::atomic<uint64_t> n_priority_tasks_total{0};
+    std::atomic<int32_t>  max_priority_observed{0};
+
+    // queues (kept sorted by effective priority desc, then queue_seq asc)
     std::deque<server_task> queue_tasks;
     std::deque<server_task> queue_tasks_deferred;
 
@@ -81,6 +90,14 @@ public:
         return queue_tasks_deferred.size();
     }
 
+    // Priority scheduling observability (thread-safe; no lock needed).
+    uint64_t priority_tasks_total() const {
+        return n_priority_tasks_total.load(std::memory_order_relaxed);
+    }
+    int32_t max_priority() const {
+        return max_priority_observed.load(std::memory_order_relaxed);
+    }
+
     //
     // Functions below are not thread-safe, must only be used before start_loop() is called
     //
@@ -112,6 +129,10 @@ public:
 
 private:
     void cleanup_pending_task(int id_target);
+
+    // Priority-FIFO helpers; caller must hold mutex_tasks.
+    void record_priority_locked(const server_task & task);
+    void assign_seq_locked(server_task & task);
 };
 
 // struct for managing server responses

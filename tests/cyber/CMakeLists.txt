@@ -30,6 +30,7 @@ cyber_llama_test(test_cyber_llama_suite  test_cyber_llama_suite.cpp)
 cyber_llama_test(test_looped_transformer test_looped_transformer.cpp)
 cyber_llama_test(test_long_horizon_kv   test_long_horizon_kv.cpp)
 cyber_llama_test(test_vulkan_scheduler  test_vulkan_scheduler.cpp)
+cyber_llama_test(test_session_fabric  test_session_fabric.cpp)
 cyber_llama_test(test_mps_kv            test_mps_kv.cpp)
 cyber_llama_test(test_plan41_abi_kv     test_plan41_abi_kv.cpp)
 cyber_llama_test(test_latent_geometry   test_latent_geometry.cpp)
@@ -393,6 +394,8 @@ add_test(NAME test_long_horizon_kv
          COMMAND test_long_horizon_kv)
 add_test(NAME test_vulkan_scheduler
          COMMAND test_vulkan_scheduler)
+add_test(NAME test_session_fabric
+         COMMAND test_session_fabric)
 add_test(NAME test_mps_kv
          COMMAND test_mps_kv)
 add_test(NAME test_plan41_abi_kv
@@ -505,6 +508,7 @@ set(CYBER_LLAMA_TESTS
     test_looped_transformer
     test_long_horizon_kv
     test_vulkan_scheduler
+    test_session_fabric
     test_mps_kv
     test_plan41_abi_kv
     test_latent_geometry)

@@ -18,6 +18,13 @@ JSON_OUT="${CYBER_LLAMA_ROUTER_MANIFEST:-${XDG_CONFIG_HOME:-${HOME}/.config}/cyb
 MODELS_MAX="${CYBER_LLAMA_ROUTER_MODELS_MAX:-1}"
 RESERVE_MIB="${CYBER_LLAMA_ROUTER_RESERVE_MIB:-1024}"
 MAX_CTX="${CYBER_LLAMA_ROUTER_MAX_CTX:-0}"
+MIN_SLOT_CTX="${CYBER_LLAMA_ROUTER_MIN_SLOT_CTX:-${CYBER_LLAMA_AUTODIAL_MIN_SLOT_CTX:-32768}}"
+# Opt-in continuous-batching scheduler gates for router child models.
+# Users can override any of these (e.g. set to 0 to disable). Thermal sensor
+# enforcement is intentionally not forced here.
+export CYBER_LLAMA_SERVER_SCHEDULER="${CYBER_LLAMA_SERVER_SCHEDULER:-1}"
+export CYBER_LLAMA_NEXTGEN_SCHED="${CYBER_LLAMA_NEXTGEN_SCHED:-0}"
+export CYBER_LLAMA_SERVER_SCHEDULER_MAX_SLOTS="${CYBER_LLAMA_SERVER_SCHEDULER_MAX_SLOTS:-4}"
 DEV_MODE=0
 FORCE_HOUR=0
 NO_REFRESH=0
@@ -36,6 +43,7 @@ Usage: launch_cyber_llama_router.sh [options]
   --models-max <N>       Max simultaneously loaded models (default 1)
   --reserve-mib <N>      Per-model VRAM reserve for auto-dial (default 1024)
   --max-ctx <N>          Optional auto-dial context cap (0 = uncapped)
+  --min-slot-ctx <N>     Minimum context tokens per parallel slot (default 32768)
   --dev-mode             Allow quiet hours (sets CYBER_LLAMA_DEV_MODE=1)
   --force-hour           Allow quiet hours (CYBER_LLAMA_ALLOW_SLEEP_WINDOW=1)
   --no-refresh           Do not regenerate per-model presets
@@ -54,6 +62,7 @@ while [[ $# -gt 0 ]]; do
         --models-max) MODELS_MAX="$2"; shift 2 ;;
         --reserve-mib) RESERVE_MIB="$2"; shift 2 ;;
         --max-ctx) MAX_CTX="$2"; shift 2 ;;
+        --min-slot-ctx) MIN_SLOT_CTX="$2"; shift 2 ;;
         --dev-mode) DEV_MODE=1; shift ;;
         --force-hour) FORCE_HOUR=1; shift ;;
         --no-refresh) NO_REFRESH=1; shift ;;
@@ -62,6 +71,11 @@ while [[ $# -gt 0 ]]; do
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
+
+if [[ ! "${MIN_SLOT_CTX}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "invalid --min-slot-ctx: ${MIN_SLOT_CTX} (expected positive integer)" >&2
+    exit 2
+fi
 
 NOW_HOUR=$((10#$(date +%H)))
 if (( NOW_HOUR >= 21 || NOW_HOUR < 9 )); then
@@ -92,6 +106,7 @@ if (( NO_REFRESH == 0 )); then
             --json-out "${JSON_OUT}"
             --reserve-mib "${RESERVE_MIB}"
             --max-ctx "${MAX_CTX}"
+            --min-slot-ctx "${MIN_SLOT_CTX}"
         )
         if [[ -n "${OVERRIDES_INI}" ]]; then
             REFRESH_ARGS+=( --overrides "${OVERRIDES_INI}" )
@@ -108,8 +123,10 @@ fi
 CMD=( "${SERVER_BIN}" --models-dir "${MODELS_DIR}" --models-preset "${PRESET_OUT}" \
       --models-max "${MODELS_MAX}" --host "${HOST}" --port "${PORT}" )
 printf '=== cyber-llama router mode ===\n'
-printf 'models_dir: %s\npreset: %s\nmodels_max: %s\n' "${MODELS_DIR}" "${PRESET_OUT}" "${MODELS_MAX}"
+printf 'models_dir: %s\npreset: %s\nmodels_max: %s\nmin_slot_ctx: %s\n' "${MODELS_DIR}" "${PRESET_OUT}" "${MODELS_MAX}" "${MIN_SLOT_CTX}"
 if [[ -n "${OVERRIDES_INI}" ]]; then printf 'overrides: %s\n' "${OVERRIDES_INI}"; fi
+printf 'scheduler: CYBER_LLAMA_SERVER_SCHEDULER=%s CYBER_LLAMA_NEXTGEN_SCHED=%s CYBER_LLAMA_SERVER_SCHEDULER_MAX_SLOTS=%s\n' \
+    "${CYBER_LLAMA_SERVER_SCHEDULER}" "${CYBER_LLAMA_NEXTGEN_SCHED}" "${CYBER_LLAMA_SERVER_SCHEDULER_MAX_SLOTS}"
 printf 'command: '; printf '%q ' "${CMD[@]}"; printf '\n'
 if (( DRY_RUN == 1 )); then echo 'DRY-RUN'; exit 0; fi
 exec "${CMD[@]}"

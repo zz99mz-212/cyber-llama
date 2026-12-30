@@ -27,6 +27,22 @@ The overrides file is optional: when absent, behavior is identical to the
 plain autodial output. Malformed override files fail before any symlink or
 preset is modified. Because overrides are re-applied on every refresh, tuned
 per-model options survive repeated router refreshes.
+
+Parallel / slot-context policy
+------------------------------
+``ctx-size`` is the shared total context (unified KV allocation) and is fitted
+to available VRAM by the autodialer. ``parallel`` is chosen so each equal slot
+keeps at least ``--min-slot-ctx`` tokens (default 32768)::
+
+    slots_by_ctx = max(1, ctx // min_slot_ctx)
+    parallel     = min(prefer_parallel, max_parallel, slots_by_ctx)
+    per_slot_ctx = ctx // parallel        # floor, matching llama.cpp split
+
+Full GPU offload with a known memory model may use this per-slot split; partial
+offload, CPU-only fallback and unknown memory inputs stay at ``parallel = 1``
+as a conservative guard. Per-slot context is reported in the manifest
+(``per_slot_ctx``) and console output for operator visibility. Per-model
+overrides still win over the auto-dialed preset values.
 """
 from __future__ import annotations
 
@@ -129,6 +145,18 @@ def parse_overrides(path: Path | None) -> dict[str, dict[str, str]]:
             continue
         sections[current][key] = value
     return sections
+
+
+def _per_slot_ctx(selected: dict) -> int | None:
+    """Nominal per-slot context: floor(ctx / parallel), matching llama.cpp."""
+    try:
+        ctx = int(selected.get("ctx", 0))
+        parallel = int(selected.get("parallel", 0))
+    except (TypeError, ValueError):
+        return None
+    if ctx <= 0 or parallel <= 0:
+        return None
+    return ctx // parallel
 
 
 def _base_preset_options(selected: dict) -> dict[str, str]:
@@ -236,6 +264,8 @@ def main() -> int:
     ap.add_argument("--prefer-parallel", type=int, default=4)
     ap.add_argument("--max-parallel", type=int, default=8)
     ap.add_argument("--min-ctx", type=int, default=2048)
+    ap.add_argument("--min-slot-ctx", type=int, default=32768,
+                    help="minimum context tokens per parallel slot (default: 32768)")
     ap.add_argument("--max-ctx", type=int, default=0)
     ap.add_argument("--json-out", default="")
     ap.add_argument("--quiet", action="store_true")
@@ -286,6 +316,7 @@ def main() -> int:
         "preset_out": str(preset_out),
         "overrides_file": str(overrides_path) if overrides_path.is_file() else None,
         "unmatched_overrides": [],
+        "min_slot_ctx": args.min_slot_ctx,
     }
     sections = ["[*]", "version = 1", ""]
     for src in models:
@@ -301,7 +332,8 @@ def main() -> int:
             "path": str(src),
         }
         if link_err is not None:
-            entry.update({"state": f"NODATA:link:{link_err}", "selected": {}})
+            entry.update({"state": f"NODATA:link:{link_err}", "selected": {},
+                          "per_slot_ctx": None})
             manifest["models"].append(entry)
             if not args.quiet:
                 print(f"{name}: NODATA:link:{link_err}")
@@ -313,6 +345,7 @@ def main() -> int:
             kv_type=args.kv_type,
             workload=args.workload,
             min_ctx=args.min_ctx,
+            min_slot_ctx=args.min_slot_ctx,
             max_ctx=args.max_ctx,
             reserve_mib=args.reserve_mib,
             prefer_parallel=args.prefer_parallel,
@@ -330,6 +363,7 @@ def main() -> int:
             entry.update({
                 "state": state,
                 "selected": selected,
+                "per_slot_ctx": _per_slot_ctx(selected),
                 "memory": profile.get("memory", {}),
                 "rationale": profile.get("rationale", []),
                 "nodata": profile.get("nodata", []),
@@ -339,7 +373,8 @@ def main() -> int:
         except Exception as exc:  # keep refreshing other models
             state = f"NODATA:autodial-exception:{exc.__class__.__name__}:{exc}"
             selected = {}
-            entry.update({"state": state, "selected": {}, "memory": {}, "rationale": [], "nodata": [state]})
+            entry.update({"state": state, "selected": {}, "per_slot_ctx": None,
+                          "memory": {}, "rationale": [], "nodata": [state]})
 
         model_override_keys = sorted(set(overrides.get("*", {})) | set(overrides.get(name, {})))
         entry["overrides_applied"] = model_override_keys if _is_capable(state) else []
@@ -354,8 +389,10 @@ def main() -> int:
             entry["preset_written"] = False
         manifest["models"].append(entry)
         if not args.quiet:
+            slot_ctx = _per_slot_ctx(selected)
             print(f"{name}: {state} ngl={selected.get('ngl')} ctx={selected.get('ctx')} "
-                  f"parallel={selected.get('parallel')} batch={selected.get('batch')}/"
+                  f"parallel={selected.get('parallel')} per_slot_ctx={slot_ctx} "
+                  f"batch={selected.get('batch')}/"
                   f"{selected.get('ubatch')} ctx_train={entry.get('ctx_train')}"
                   + (f" overrides={','.join(model_override_keys)}" if model_override_keys else ""))
 

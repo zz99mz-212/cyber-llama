@@ -541,6 +541,9 @@ def autodial(args: argparse.Namespace) -> dict[str, Any]:
     elif args.workload == "batch":
         preferred_parallel = min(args.max_parallel, max(preferred_parallel, 8))
     preferred_parallel = max(1, min(preferred_parallel, args.max_parallel))
+    min_slot_ctx = int(getattr(args, "min_slot_ctx", 32768))
+    if min_slot_ctx < 1:
+        min_slot_ctx = 32768
 
     reserve_mib = args.reserve_mib
     gpu_free_mib = None
@@ -671,11 +674,15 @@ def autodial(args: argparse.Namespace) -> dict[str, Any]:
     elif gpu_free_mib is None or (ctx_mib_per_token <= 0 and fixed_mib <= 0) or model_mib <= 0:
         state = "NODATA:insufficient-memory-inputs"
         nodata.append("NODATA:autodial-memory")
+        selected["parallel"] = 1
+        rationale.append("parallel=1: unknown memory inputs (conservative guard)")
     else:
         budget_mib = gpu_free_mib - reserve_mib
         if budget_mib <= 0:
             state = "NODATA:vram-reserve-exceeds-free"
             nodata.append("NODATA:vram-reserve-exceeds-free")
+            selected["parallel"] = 1
+            rationale.append("parallel=1: VRAM budget non-positive (conservative guard)")
         else:
             partial_offload = False
             blocks = gguf.get("block_count")
@@ -754,20 +761,43 @@ def autodial(args: argparse.Namespace) -> dict[str, Any]:
             headroom = budget_mib - (eff_model_mib + ctx_mib + compute_mib)
             memory["headroom_after_mib"] = round(headroom, 1)
             if selected["ngl"] == 0 or partial_offload:
-                # Partial offload must stay single-slot to avoid duplicated
+                # Partial/CPU offload must stay single-slot to avoid duplicated
                 # recurrent/KV state above the measured VRAM budget.
                 parallel = 1
-            elif headroom >= 1024:
-                parallel = preferred_parallel
-            elif headroom >= 512:
-                parallel = min(preferred_parallel, 2)
+                rationale.append(
+                    "parallel=1 for %s offload (conservative guard)" %
+                    ("partial" if partial_offload else "CPU"))
             else:
-                parallel = 1
+                # Full GPU offload with a known memory model. selected["ctx"]
+                # is the shared total context across one unified KV allocation;
+                # splitting it across parallel slots does not add total KV
+                # memory. Pick as many equal slots as fit while each slot keeps
+                # at least min_slot_ctx tokens:
+                #   slots_by_ctx = max(1, selected_ctx // min_slot_ctx)
+                #   per_slot_ctx = selected_ctx // parallel
+                # Do not dial down to 1 just because headroom_after < 512 MiB;
+                # total ctx memory is already inside the VRAM budget.
+                slots_by_ctx = max(1, selected["ctx"] // min_slot_ctx)
+                parallel = min(preferred_parallel, args.max_parallel, slots_by_ctx)
+                rationale.append(
+                    "parallel=%d from total_ctx=%d per_slot_ctx=%d "
+                    "min_slot_ctx=%d (shared total context; slots_by_ctx=%d)" %
+                    (parallel, selected["ctx"],
+                     selected["ctx"] // max(1, parallel), min_slot_ctx,
+                     slots_by_ctx))
             selected["parallel"] = max(1, min(parallel, args.max_parallel))
             if selected["parallel"] < preferred_parallel:
                 rationale.append(
-                    "parallel dialed %d->%d (headroom=%.0fMiB)" %
-                    (preferred_parallel, selected["parallel"], headroom))
+                    "parallel dialed %d->%d (total_ctx=%d per_slot_ctx=%d "
+                    "min_slot_ctx=%d headroom=%.0fMiB)" %
+                    (preferred_parallel, selected["parallel"], selected["ctx"],
+                     selected["ctx"] // max(1, selected["parallel"]),
+                     min_slot_ctx, headroom))
+            per_slot_ctx = selected["ctx"] // max(1, selected["parallel"])
+            if per_slot_ctx < min_slot_ctx:
+                nodata.append(
+                    "NODATA:per-slot-ctx-below-min-slot-ctx:%d<%d" %
+                    (per_slot_ctx, min_slot_ctx))
             # Near-limit ubatch: use 128 when only a small headroom remains.
             if headroom < 512 and selected["ubatch"] > 128:
                 selected["ubatch"] = 128
@@ -822,6 +852,7 @@ def autodial(args: argparse.Namespace) -> dict[str, Any]:
         "policy": {
             "reserve_mib": reserve_mib,
             "min_ctx": args.min_ctx,
+            "min_slot_ctx": min_slot_ctx,
             "prefer_parallel": args.prefer_parallel,
             "max_parallel": args.max_parallel,
             "kv_type": kv_type,
@@ -873,6 +904,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--kv-type", choices=["auto", "q8_0", "f16"], default="auto")
     p.add_argument("--workload", choices=["balanced", "chat", "long_context", "batch"], default="balanced")
     p.add_argument("--min-ctx", type=int, default=4096)
+    p.add_argument("--min-slot-ctx", type=int, default=32768,
+                   help="minimum context tokens per parallel slot (default: 32768)")
     p.add_argument("--max-ctx", type=int, default=0)
     p.add_argument("--reserve-mib", type=int, default=1024)
     p.add_argument("--prefer-parallel", type=int, default=4)
@@ -903,6 +936,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.max_parallel < 1 or args.prefer_parallel < 1:
         print("invalid parallel bounds", file=sys.stderr)
         return 2
+    if args.min_slot_ctx < 1:
+        print("invalid --min-slot-ctx (must be >=1)", file=sys.stderr)
+        return 2
 
     profile = autodial(args)
     if args.json:
@@ -912,7 +948,9 @@ def main(argv: list[str] | None = None) -> int:
     else:
         sel = profile["selected"]
         print(f"state: {profile['state']}")
+        slot_ctx = sel['ctx'] // max(1, sel['parallel'])
         print(f"selected: ngl={sel['ngl']} ctx={sel['ctx']} parallel={sel['parallel']} "
+              f"per_slot_ctx={slot_ctx} "
               f"batch={sel['batch']} ubatch={sel['ubatch']} kv={sel['kv_type']} "
               f"threads={sel['threads']}/{sel['threads_batch']}")
         if profile["rationale"]:

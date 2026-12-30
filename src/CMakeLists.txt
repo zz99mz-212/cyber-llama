@@ -123,6 +123,7 @@ add_library(llama
             cyber/reason_modes.cpp
             cyber/reasoning_protocol.cpp
             cyber/request_queue.cpp
+            cyber/session_fabric.cpp
             cyber/resource_planner.cpp
             cyber/roofline.cpp
             cyber/rope_context.cpp
